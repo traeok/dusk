@@ -1,0 +1,6 @@
+{
+  "name": "Dusk",
+  "rust": ".",
+  "root": "App",
+  "appearance": "dark"
+}

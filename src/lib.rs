@@ -1,0 +1,59 @@
+use nsh_core::{
+    desktop::{TitleBarStyle, WindowAttributes, WindowPosition},
+    element::{Root, desktop},
+    platform::Appearance,
+    prelude::*,
+};
+
+mod app;
+mod calendar;
+mod graph;
+mod images;
+mod layout;
+mod palette;
+mod reader;
+mod store;
+mod style;
+mod summary;
+
+#[native_module("app/native")]
+fn native(registry: &mut Registry) {
+    registry.register::<App>();
+}
+
+#[component]
+pub fn App() -> impl IntoElement {
+    shell(notebook)
+}
+
+fn shell(content: impl Fn() -> View + Clone + 'static) -> AnyElement {
+    if !is_desktop() {
+        return content().into_element();
+    }
+    let mut attrs = WindowAttributes::default();
+    attrs.min_size = Some(Some(size(px(360.), px(480.))));
+    let bar = attrs.title_bar.get_or_insert_default();
+    bar.style = TitleBarStyle::Hidden;
+    bar.height = Some(px(52.));
+    desktop::window()
+        .id("notebook")
+        .title("Dusk")
+        .attributes(attrs)
+        .default_size(size(px(1160.), px(784.)))
+        .default_position(WindowPosition::Center)
+        .content(content)
+        .into_element()
+}
+
+fn notebook() -> View {
+    match app::Controller::open() {
+        Ok(controller) => controller.workspace(),
+        Err(e) => view().flex_1().bg(rgb(style::PAPER)).p(px(36.)).child(
+            text(format!("Could not open your notebook\n{e:#}")).text_color(rgb(style::TEXT)),
+        ),
+    }
+}
+
+pub fn root() -> Root {
+    Root::new::<App>(|| ()).appearance(Appearance::Dark)
+}

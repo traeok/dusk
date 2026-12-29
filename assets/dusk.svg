@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 0 44 44">
+  <defs>
+    <linearGradient id="twilight" x2="0" y2="1">
+      <stop stop-color="#ffd1a3"/>
+      <stop offset=".48" stop-color="#ff999a"/>
+      <stop offset="1" stop-color="#af8aff"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#twilight)" d="M2 22a20 20 0 0 1 40 0Zm0 3h40q-6 5-20 5T2 25Zm4 6q16 5 32 0-6 7-16 7T6 31Z"/>
+</svg>

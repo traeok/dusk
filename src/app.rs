@@ -1,0 +1,690 @@
+use crate::{palette::Mode, store::Library, summary};
+use anyhow::{Context as _, Result, ensure};
+use chrono::{Local, NaiveDate};
+use nsh_core::{
+    desktop::WindowAttributes, element::desktop, keymap::When, platform::Lifecycle, prelude::*,
+};
+use std::{path::PathBuf, time::Duration};
+
+#[cfg(test)]
+mod spotlight_tests;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Page {
+    Note,
+    Calendar(NaiveDate),
+    Graph,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Location {
+    project: usize,
+    note: Option<usize>,
+    page: Page,
+}
+
+#[derive(Clone)]
+pub(crate) enum Command {
+    Palette(Mode),
+    Open {
+        project: usize,
+        note: usize,
+        edit: bool,
+    },
+    Switch(usize),
+    AddProject(String),
+    Create(String),
+    Daily(NaiveDate),
+    Today,
+    Calendar,
+    Month(NaiveDate),
+    Graph,
+    Edit(bool),
+    Insert(String),
+    Toggle(usize),
+    Summary,
+    RetrySummary,
+    CloseSummary,
+    CopySummary,
+    Back,
+    Forward,
+    Sidebar,
+    Reveal,
+    Reload,
+    Save,
+    Recover,
+    Dismiss,
+}
+
+#[derive(PartialEq)]
+pub(crate) enum Summary {
+    Pending,
+    Ready(String),
+    Error(String),
+}
+
+pub(crate) struct Workspace {
+    pub library: Library,
+    pub page: Page,
+    pub editing: bool,
+    pub draft: String,
+    pub dirty: bool,
+    pub backlinks: Vec<usize>,
+    back: Vec<Location>,
+    forward: Vec<Location>,
+}
+
+impl Workspace {
+    pub fn new(library: Library) -> Self {
+        let mut ws = Self {
+            library,
+            page: Page::Note,
+            editing: false,
+            draft: String::new(),
+            dirty: false,
+            backlinks: vec![],
+            back: vec![],
+            forward: vec![],
+        };
+        ws.load(false);
+        ws
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
+    fn location(&self) -> Location {
+        Location {
+            project: self.library.current,
+            note: self.library.project().active,
+            page: self.page,
+        }
+    }
+
+    pub fn page_name(&self) -> &str {
+        match self.page {
+            Page::Calendar(_) => "Calendar",
+            Page::Graph => "Graph",
+            Page::Note => self.library.note().map_or("Notes", |n| &n.title),
+        }
+    }
+
+    fn load(&mut self, edit: bool) {
+        self.editing = false;
+        self.backlinks.clear();
+        self.draft.clear();
+        if self.page == Page::Note
+            && let Some(note) = self.library.note()
+        {
+            self.editing = edit || note.body.is_empty();
+            self.draft.clone_from(&note.body);
+            let project = self.library.project();
+            for (i, other) in project.notes.iter().enumerate() {
+                if Some(i) != project.active
+                    && other
+                        .links
+                        .iter()
+                        .any(|link| project.find(link) == project.active)
+                {
+                    self.backlinks.push(i);
+                }
+            }
+        }
+    }
+
+    fn save(&mut self) -> Result<()> {
+        if self.dirty {
+            self.library.project_mut().save(self.draft.clone())?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
+
+    fn recover(&mut self) -> Result<()> {
+        let note = self.library.note().context("No open note to recover")?;
+        let name = format!(
+            "{} (copy {})",
+            note.title,
+            Local::now().format("%Y%m%d-%H%M%S")
+        );
+        let index = self.library.project_mut().create(&name, &self.draft)?;
+        self.library.project_mut().active = Some(index);
+        self.dirty = false;
+        self.library.remember()?;
+        self.reload()?;
+        Ok(())
+    }
+
+    fn reload(&mut self) -> Result<()> {
+        self.library = Library::open(self.library.root.clone())?;
+        self.back.clear();
+        self.forward.clear();
+        self.load(self.editing);
+        Ok(())
+    }
+
+    fn navigate(&mut self, command: Command) -> Result<()> {
+        use Command::*;
+        let here = self.location();
+        let mut to = here;
+        let mut edit = false;
+        let mut record = true;
+        match command {
+            AddProject(name) => {
+                let project = self.library.add_project(&name)?;
+                return self.navigate(Switch(project));
+            }
+            Switch(project) => {
+                let group = self
+                    .library
+                    .projects
+                    .get(project)
+                    .context("Project no longer exists")?;
+                to = Location {
+                    project,
+                    note: group.active,
+                    page: Page::Note,
+                };
+            }
+            Open {
+                project,
+                note,
+                edit: editing,
+            } => {
+                let group = self
+                    .library
+                    .projects
+                    .get(project)
+                    .context("Project no longer exists")?;
+                ensure!(note < group.notes.len(), "Note no longer exists");
+                to = Location {
+                    project,
+                    note: Some(note),
+                    page: Page::Note,
+                };
+                edit = editing;
+            }
+            Create(title) => {
+                to.note = Some(self.library.project_mut().open_or_create(&title)?);
+                to.page = Page::Note;
+            }
+            Today => return self.navigate(Daily(Local::now().date_naive())),
+            Daily(date) => return self.navigate(Create(date.to_string())),
+            Calendar => {
+                let date = self
+                    .library
+                    .note()
+                    .and_then(|n| n.date)
+                    .unwrap_or_else(|| Local::now().date_naive());
+                to.page = Page::Calendar(date);
+            }
+            Month(date) => {
+                self.page = Page::Calendar(date);
+                return Ok(());
+            }
+            Graph => to.page = Page::Graph,
+            Back | Forward => {
+                let (from, dest) = if matches!(command, Back) {
+                    (&mut self.back, &mut self.forward)
+                } else {
+                    (&mut self.forward, &mut self.back)
+                };
+                let Some(previous) = from.pop() else {
+                    return Ok(());
+                };
+                dest.push(here);
+                to = previous;
+                record = false;
+            }
+            Edit(enabled) => {
+                if here.page == Page::Note && here.note.is_some() {
+                    self.editing = enabled;
+                }
+                return Ok(());
+            }
+            Toggle(offset) => {
+                let mut body = self.draft.clone();
+                let checked = match body.as_bytes().get(offset) {
+                    Some(b' ') => "x",
+                    Some(b'x' | b'X') => " ",
+                    _ => return Ok(()),
+                };
+                body.replace_range(offset..offset + 1, checked);
+                self.library.project_mut().save(body.clone())?;
+                self.draft = body;
+                return Ok(());
+            }
+            Reload => return self.reload(),
+            _ => unreachable!("not a navigation command"),
+        }
+        if here != to && record {
+            self.back.push(here);
+            self.forward.clear();
+        }
+        self.library.current = to.project;
+        self.library.project_mut().active = to.note;
+        self.page = to.page;
+        self.load(edit);
+        Ok(())
+    }
+}
+
+// Native input owns the caret, composition and undo history. A change to the
+// save indicator or a search query must never replace the editor subtree.
+#[derive(Clone, Copy)]
+pub(crate) struct Controller {
+    pub data: Stored<Workspace>,
+    pub editor: ElementRef,
+    pub revision: Signal<u64>,
+    pub notes_revision: Signal<u64>,
+    pub stats: Signal<(usize, bool)>,
+    pub sidebar: Signal<bool>,
+    pub narrow: Memo<bool>,
+    pub drawer: Signal<bool>,
+    pub palette: Signal<Option<Mode>>,
+    pub popup: Stored<Option<desktop::WindowRef>>,
+    pub error: Signal<Option<String>>,
+    pub summary: Signal<Option<Summary>>,
+    pub copied: Signal<bool>,
+    main: Stored<desktop::WindowRef>,
+    owner: Owner,
+    saving: Stored<Option<Spawned<()>>>,
+    summarizing: Stored<Option<Spawned<()>>>,
+}
+
+impl Controller {
+    pub fn open() -> Result<Self> {
+        let root = std::env::var_os("DUSK_HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                if is_desktop() {
+                    dirs::document_dir().or_else(dirs::home_dir)
+                } else {
+                    data_dir()
+                }
+                .map(|dir| dir.join("Dusk"))
+            })
+            .context("Cannot find a directory for your notes")?;
+        let this = Self::new(Library::open(root)?);
+        this.bind();
+        Ok(this)
+    }
+
+    fn new(library: Library) -> Self {
+        let ws = Workspace::new(library);
+        let words = ws.library.note().map_or(0, |n| n.words);
+        Self {
+            data: stored(ws),
+            editor: element_ref(),
+            revision: signal(0),
+            notes_revision: signal(0),
+            stats: signal((words, false)),
+            sidebar: signal(true),
+            narrow: computed(|| window().width.0 < 810.),
+            drawer: signal(false),
+            palette: signal(None),
+            popup: stored(None),
+            error: signal(None),
+            summary: signal(None),
+            copied: signal(false),
+            main: stored(desktop::current_window()),
+            owner: Owner::current(),
+            saving: stored(None),
+            summarizing: stored(None),
+        }
+    }
+
+    fn bind(self) {
+        on_back_press(move || {
+            if self.escape() {
+                return true;
+            }
+            if self.data.with(|ws| ws.can_go_back()) {
+                self.go(Command::Back);
+                return true;
+            }
+            false
+        });
+        effect(move || {
+            if lifecycle() != Lifecycle::Active {
+                self.save();
+            }
+        });
+        effect(move || {
+            if !self.narrow.get() {
+                self.drawer.set(false);
+            }
+        });
+        if !is_desktop() {
+            return;
+        }
+        let main = self.main.get();
+        let mut attributes = WindowAttributes::default();
+        attributes.close_on_press = Some(false);
+        main.set(attributes);
+        main.on_close_press(move |_| {
+            if self.save() {
+                desktop::quit();
+            }
+        });
+        desktop::on_quit_request(move || {
+            if self.save() {
+                desktop::quit();
+            } else {
+                desktop::cancel_quit_request();
+            }
+        });
+        main.on_focus_change(move |focused| {
+            if !focused {
+                self.save();
+            }
+        });
+        effect(move || {
+            self.revision.get();
+            let mut attrs = WindowAttributes::default();
+            attrs.title =
+                Some(self.data.with(|ws| {
+                    format!("{} — {} — Dusk", ws.page_name(), ws.library.project().name)
+                }));
+            self.main.get().set(attrs);
+        });
+        let registration = desktop::register_global_shortcut("ctrl+alt+space", move || {
+            let foreground = self
+                .main
+                .get()
+                .state()
+                .is_some_and(|s| s.focused && s.visible && !s.minimized);
+            self.quick_search(foreground);
+        });
+        spawn(async move {
+            if !registration.await {
+                self.error.set(Some(
+                    "Global search shortcut unavailable. Use Search in Dusk.".into(),
+                ));
+            }
+        });
+        for (key, command) in [
+            ("mod+k", Command::Palette(Mode::Search)),
+            ("mod+n", Command::Palette(Mode::New)),
+            ("mod+d", Command::Today),
+            ("mod+s", Command::Save),
+            ("mod+b", Command::Sidebar),
+            ("mod+r", Command::Reload),
+            ("alt+left", Command::Back),
+            ("alt+right", Command::Forward),
+        ] {
+            bind_key(key, move || {
+                if self.in_palette() {
+                    if key == "mod+k" {
+                        self.go(Command::Dismiss);
+                    }
+                } else {
+                    self.go(command.clone());
+                }
+            });
+        }
+        bind_key("mod+e", move || {
+            if !self.in_palette()
+                && self
+                    .data
+                    .with(|ws| ws.page == Page::Note && ws.library.note().is_some())
+            {
+                self.go(Command::Edit(!self.data.with(|ws| ws.editing)));
+            }
+        });
+        bind_key("mod+l", move || {
+            if !self.in_palette() && self.data.with(|ws| ws.editing) {
+                self.go(Command::Palette(Mode::Link));
+            }
+        });
+        bind_key("escape", move || {
+            self.escape();
+        });
+    }
+
+    fn escape(self) -> bool {
+        if self.in_palette() || self.error.get_untracked().is_some() {
+            self.go(Command::Dismiss);
+        } else if self.drawer.get_untracked() {
+            self.drawer.set(false);
+        } else if self.summary.with_untracked(Option::is_some) {
+            self.go(Command::CloseSummary);
+        } else if self.data.with(|ws| ws.editing) {
+            self.go(Command::Edit(false));
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub fn in_palette(self) -> bool {
+        self.popup.get().is_some() || self.palette.get_untracked().is_some()
+    }
+
+    fn quick_search(self, foreground: bool) {
+        if self.popup.get().is_some() {
+            self.close_popup();
+        } else if foreground {
+            if self.palette.get_untracked() == Some(Mode::Search) {
+                self.go(Command::Dismiss);
+            } else {
+                self.go(Command::Palette(Mode::Search));
+            }
+        } else {
+            self.error.set(None);
+            self.popup
+                .replace(desktop::open_window(self.search_window()));
+        }
+    }
+
+    fn close_popup(self) {
+        if let Some(window) = self.popup.replace(None) {
+            window.close();
+        }
+    }
+
+    pub fn changed(self, value: &str) {
+        if !self.data.with(|ws| {
+            if !ws.editing || ws.draft == value {
+                return false;
+            }
+            ws.draft.clear();
+            ws.draft.push_str(value);
+            ws.dirty = true;
+            true
+        }) {
+            return;
+        }
+        self.stats.set((value.split_whitespace().count(), true));
+        let pending = self.owner.run(|| {
+            set_timeout(Duration::from_millis(320), move || {
+                self.saving.replace(None);
+                self.save();
+            })
+        });
+        if let Some(old) = self.saving.replace(Some(pending)) {
+            old.cancel();
+        }
+    }
+
+    pub fn save(self) -> bool {
+        if let Some(old) = self.saving.replace(None) {
+            old.cancel();
+        }
+        if !self.data.with(|ws| ws.dirty) {
+            return true;
+        }
+        match self.data.with(Workspace::save) {
+            Ok(()) => {
+                self.stats.update(|(_, dirty)| *dirty = false);
+                self.notes_revision.update(|r| *r += 1);
+                self.error.set(None);
+                true
+            }
+            Err(e) => {
+                self.palette.set(None);
+                self.close_popup();
+                self.drawer.set(false);
+                self.error.set(Some(format!("Not saved: {e:#}")));
+                false
+            }
+        }
+    }
+
+    fn close_summary(self) {
+        if let Some(task) = self.summarizing.replace(None) {
+            task.cancel();
+        }
+        self.summary.set(None);
+        self.copied.set(false);
+    }
+
+    fn summarize(self) -> Result<()> {
+        let (title, body) = self
+            .data
+            .with(|ws| ws.library.note().map(|n| (n.title.clone(), n.body.clone())))
+            .context("No open note")?;
+        ensure!(
+            !body.trim().is_empty(),
+            "Write something before summarizing this note"
+        );
+        if self.data.with(|ws| ws.editing) {
+            self.go(Command::Edit(false));
+        }
+        self.close_summary();
+        self.summary.set(Some(Summary::Pending));
+        let task = self.owner.run(|| {
+            spawn(async move {
+                let result = smol::unblock(move || summary::summarize(&title, &body)).await;
+                self.summary.set(Some(match result {
+                    Ok(value) => Summary::Ready(value),
+                    Err(e) => Summary::Error(format!("{e:#}")),
+                }));
+            })
+        });
+        self.summarizing.replace(Some(task));
+        Ok(())
+    }
+
+    pub fn go(self, cmd: Command) {
+        if let Err(e) = self.execute(cmd) {
+            self.error.set(Some(format!("{e:#}")));
+        }
+    }
+
+    fn execute(self, cmd: Command) -> Result<()> {
+        use Command::*;
+        let mut warning = None;
+        match cmd {
+            Edit(active) if self.data.with(|ws| ws.editing == active) => return Ok(()),
+            Dismiss => {
+                if self.popup.get().is_some() {
+                    self.close_popup();
+                    return Ok(());
+                }
+                self.palette.set(None);
+                self.error.set(None);
+                if self.data.with(|ws| ws.editing) {
+                    self.editor.focus();
+                }
+                return Ok(());
+            }
+            Sidebar => {
+                let visible = if self.narrow.get_untracked() {
+                    self.drawer
+                } else {
+                    self.sidebar
+                };
+                visible.update(|v| *v = !*v);
+                return Ok(());
+            }
+            Reveal => {
+                let dir = self.data.with(|ws| ws.library.project().dir.clone());
+                spawn(async move {
+                    if let Err(e) = open_path(dir).await {
+                        self.error.set(Some(e));
+                    }
+                });
+                return Ok(());
+            }
+            Recover => self.data.with(Workspace::recover)?,
+            _ if !self.save() => return Ok(()),
+            Save => return Ok(()),
+            Palette(mode) => {
+                self.drawer.set(false);
+                self.error.set(None);
+                self.palette.set(Some(mode));
+                return Ok(());
+            }
+            Insert(title) => {
+                self.palette.set(None);
+                self.editor.focus();
+                self.editor.insert_text(format!("[[{title}]]"));
+                return Ok(());
+            }
+            Summary if self.summary.with_untracked(Option::is_some) => {
+                self.close_summary();
+                return Ok(());
+            }
+            Summary | RetrySummary => return self.summarize(),
+            CloseSummary => {
+                self.close_summary();
+                return Ok(());
+            }
+            CopySummary => {
+                self.summary.with_untracked(|s| {
+                    if let Some(crate::app::Summary::Ready(body)) = s {
+                        drop(set_clipboard_text(body.clone()));
+                        self.copied.set(true);
+                    }
+                });
+                return Ok(());
+            }
+            _ => self.data.with(|ws| -> Result<()> {
+                let previous = ws.location();
+                ws.navigate(cmd)?;
+                let current = ws.location();
+                // A preference write can fail after the note has already opened.
+                // Keep the displayed editor in sync with its actual save target.
+                if (current.project, current.note) != (previous.project, previous.note)
+                    && let Err(e) = ws.library.remember()
+                {
+                    warning = Some(format!("Cannot remember the open note: {e:#}"));
+                }
+                Ok(())
+            })?,
+        }
+        self.close_summary();
+        self.error.set(warning);
+        self.palette.set(None);
+        self.drawer.set(false);
+        if self.popup.get().is_some() {
+            self.close_popup();
+            let main = self.main.get();
+            main.show();
+            if main.state().is_some_and(|s| s.minimized) {
+                main.restore();
+            }
+            main.focus();
+        }
+        let words = self
+            .data
+            .with(|ws| ws.library.note().map_or(0, |n| n.words));
+        self.stats.set((words, false));
+        self.revision.update(|r| *r += 1);
+        Ok(())
+    }
+}
+
+pub(crate) fn bind_key(key: &str, f: impl Fn() + 'static) {
+    let options = KeyOptions {
+        when: When::Always,
+        ..Default::default()
+    };
+    on_key_with(key, options, move |_| f());
+}

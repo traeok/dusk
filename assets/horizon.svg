@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="270" height="142" viewBox="0 0 270 142">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#14141c"/>
+      <stop offset=".42" stop-color="#29263f"/>
+      <stop offset=".73" stop-color="#765671"/>
+      <stop offset="1" stop-color="#dd9787"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#ffc791" stop-opacity=".64"/>
+      <stop offset="1" stop-color="#fc9199" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sun" x2="0" y2="1">
+      <stop stop-color="#ffdaae"/>
+      <stop offset="1" stop-color="#ffa0a2"/>
+    </linearGradient>
+    <linearGradient id="front" x2="0" y2="1">
+      <stop stop-color="#201e2d"/>
+      <stop offset="1" stop-color="#14141c"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h270v142H0z"/>
+  <ellipse cx="176" cy="103" rx="110" ry="68" fill="url(#glow)"/>
+  <g fill="#fff1ea" opacity=".68">
+    <circle cx="25" cy="58" r=".7"/><circle cx="62" cy="41" r=".8"/><circle cx="87" cy="54" r=".5"/>
+    <circle cx="150" cy="45" r=".7"/><circle cx="35" cy="30" r=".55"/><circle cx="199" cy="58" r=".55"/>
+    <circle cx="235" cy="26" r=".6"/><circle cx="252" cy="52" r="1"/><circle cx="120" cy="27" r=".7"/>
+    <circle cx="145" cy="71" r=".55"/><circle cx="99" cy="78" r=".7"/><circle cx="201" cy="32" r=".7"/>
+    <path d="m101 39 .6 3 2.4.6-2.4.5-.6 3-.6-3-2.4-.5 2.4-.6Z"/>
+  </g>
+  <circle cx="176" cy="97" r="22" fill="url(#sun)"/>
+  <path fill="#e89d9d" opacity=".38" d="m83 86 70-1 48 2zm101-10 43-2 18 1zm-57 16 75-1 29 1z"/>
+  <path fill="#725773" d="m0 98 77-6 18 8 12-2 17 5 19-7 17 6 14-2 10 4 12-5 15-1 25-7 34-6v57H0Z"/>
+  <path fill="#514362" d="m0 75 26 6 14-1 26 8 16-2 15 6 13 1 32 13 16 2 24 7 88-21v48H0Z"/>
+  <path fill="#39334f" d="m270 74-10 4-9-1-20 9-8 1-12 6-12 1-7 5-20 6-21 4-15 6-42 11H0v16h270Z"/>
+  <path fill="#2b283e" d="m0 80 8 3 14-1 17 9 11 1 15 6 8 1 18 8 15 2 8 4 12 1 27 8 21 4 96 10v6H0Z"/>
+  <path fill="url(#front)" d="m0 93 28 10 25 4 25 9 46 8 38 1 35-10 20-3 21-9 14-1 18-8v48H0Z"/>
+</svg>

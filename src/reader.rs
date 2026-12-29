@@ -1,8 +1,9 @@
 use crate::app::{Command, Controller};
 use markdown::{ParseOptions, mdast::Node, to_mdast};
 use nsh_base::text_view::{
-    Image, TextViewClasses, TextViewCodeAction, TextViewImageContext, TextViewLinkPressEvent,
-    TextViewTaskPressEvent, text_view,
+    Image, TextViewClasses, TextViewCodeAction, TextViewContextMenuSelectEvent,
+    TextViewImageContext, TextViewLinkPressEvent, TextViewMenuItem as Item, TextViewTaskPressEvent,
+    text_view,
 };
 use nsh_core::prelude::*;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -81,6 +82,26 @@ pub fn body(source: &str, dir: &Path, folder: &str, app: Controller) -> impl Int
         .markdown(markdown)
         .classes(classes)
         .selectable(true)
+        .context_menu(vec![
+            Item::new(Item::OPEN_LINK),
+            Item::new(Item::COPY_LINK),
+            Item::new(Item::COPY),
+            Item::new("markdown").with_label("Copy Markdown"),
+            Item::new("note").with_label("Copy Note Link"),
+            Item::new("edit").with_label("Edit Note"),
+        ])
+        .on_context_menu_select(move |event: &TextViewContextMenuSelectEvent| {
+            match event.id.as_ref() {
+                "edit" => app.go(Command::Edit(true)),
+                "markdown" => drop(set_clipboard_text(app.data.with(|ws| ws.draft.clone()))),
+                "note" => app.data.with(|ws| {
+                    if let Some(note) = ws.library.note() {
+                        drop(set_clipboard_text(note.wiki_link()));
+                    }
+                }),
+                _ => {}
+            }
+        })
         .code_block_actions(vec![TextViewCodeAction::new("copy")])
         .on_task_press(move |event: &TextViewTaskPressEvent| {
             if let Some(&Some(offset)) = tasks.get(event.index as usize) {

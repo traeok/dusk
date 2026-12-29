@@ -476,3 +476,199 @@ fn settings_scrolls_and_keeps_the_editor_draft_in_a_small_window() {
     assert!(lib.note().unwrap().body.contains("Draft in progress"));
     assert!(lib.note().unwrap().body.contains(" more"));
 }
+
+#[test]
+fn sidebar_menus_target_the_clicked_row_and_keep_the_open_draft() {
+    let mut desk = Desk::new(Os::MacOs);
+    let app = &mut desk.app;
+    let personal = desk.dir.path().join("Personal");
+    let file = personal.join("Keyboard shortcuts.md");
+    let keys = fs::read_to_string(&file).unwrap();
+    app.right_click("id:project").unwrap();
+    app.choose_menu_item("New Folder…").unwrap();
+    app.type_text("id:query", "Reference").unwrap();
+    app.submit("id:query").unwrap();
+    app.right_click("id:folder-0").unwrap();
+    app.choose_menu_item("New Note Here…").unwrap();
+    app.type_text("id:query", "Draft").unwrap();
+    app.submit("id:query").unwrap();
+    app.type_text("id:editor", "in progress").unwrap();
+    app.right_click("id:note-3").unwrap();
+    app.choose_menu_item("Copy Markdown").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("in progress"));
+    app.right_click("id:note-0").unwrap();
+    app.choose_menu_item("Move to Folder…").unwrap();
+    app.press("id:choice-0").unwrap();
+    assert!(!file.exists());
+    app.right_click("id:note-0").unwrap();
+    app.choose_menu_item("Rename…").unwrap();
+    app.type_text("id:query", "Tips").unwrap();
+    app.submit("id:query").unwrap();
+    let tips = personal.join("Reference/Tips.md");
+    assert_eq!(fs::read_to_string(&tips).unwrap(), keys);
+    app.right_click("id:note-0").unwrap();
+    app.choose_menu_item("Copy Note Link").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("[[Reference/Tips]]"));
+    app.right_click("id:note-0").unwrap();
+    app.choose_menu_item("Move to Trash…").unwrap(); // Headless chooses Cancel.
+    assert!(tips.exists());
+    app.type_text("id:editor", "!").unwrap();
+    app.press_key("mod+s").unwrap();
+    assert_eq!(
+        fs::read_to_string(personal.join("Reference/Draft.md")).unwrap(),
+        "in progress!"
+    );
+    app.right_click("id:note-0").unwrap();
+    app.choose_menu_item("Duplicate").unwrap();
+    assert_eq!(
+        fs::read_to_string(personal.join("Reference/Tips (copy).md")).unwrap(),
+        keys
+    );
+}
+
+#[test]
+fn editor_menu_formats_unicode_and_extracts_to_a_link_without_clobbering() {
+    let mut desk = Desk::new(Os::MacOs);
+    let app = &mut desk.app;
+    let dir = desk.dir.path().join("Personal");
+    app.press("id:new-note").unwrap();
+    app.type_text("id:query", "Original").unwrap();
+    app.submit("id:query").unwrap();
+    app.type_text("id:editor", "🍏 café").unwrap();
+    app.press_key("mod+a").unwrap();
+    app.right_click("id:editor").unwrap();
+    app.choose_menu_item("Format > Bold").unwrap();
+    app.press_key("mod+s").unwrap();
+    let source = dir.join("Original.md");
+    assert_eq!(fs::read_to_string(&source).unwrap(), "**🍏 café**");
+    app.right_click("id:editor").unwrap();
+    app.choose_menu_item("Format > Bold").unwrap();
+    app.right_click("id:editor").unwrap();
+    app.choose_menu_item("Turn Into > Checklist").unwrap();
+    app.press_key("mod+s").unwrap();
+    assert_eq!(fs::read_to_string(&source).unwrap(), "- [ ] 🍏 café");
+    app.right_click("id:editor").unwrap();
+    app.choose_menu_item("Extract to New Note…").unwrap();
+    app.type_text("id:query", "Original").unwrap();
+    app.submit("id:query").unwrap();
+    app.wait_for("A note with that title already exists")
+        .unwrap();
+    assert_eq!(fs::read_to_string(&source).unwrap(), "- [ ] 🍏 café");
+    app.clear("id:query").unwrap();
+    app.type_text("id:query", "Groceries").unwrap();
+    app.submit("id:query").unwrap();
+    app.press_key("mod+s").unwrap();
+    assert_eq!(fs::read_to_string(&source).unwrap(), "[[Groceries]]");
+    assert_eq!(
+        fs::read_to_string(dir.join("Groceries.md")).unwrap(),
+        "- [ ] 🍏 café"
+    );
+    app.press("id:Read").unwrap();
+    app.wait_for("id:reader").unwrap();
+}
+
+#[test]
+fn menu_renames_nested_folders_and_links_selected_text_to_a_note() {
+    let mut desk = Desk::new(Os::MacOs);
+    let app = &mut desk.app;
+    let dir = desk.dir.path().join("Personal");
+    for (target, item, name) in [
+        ("id:project", "New Folder…", "Drafts"),
+        ("id:folder-0", "New Subfolder…", "Summer"),
+        ("id:folder-1", "New Note Here…", "Journal"),
+    ] {
+        app.right_click(target).unwrap();
+        app.choose_menu_item(item).unwrap();
+        app.type_text("id:query", name).unwrap();
+        app.submit("id:query").unwrap();
+    }
+    app.type_text("id:editor", "read this").unwrap();
+    app.press_key("mod+a").unwrap();
+    app.right_click("id:editor").unwrap();
+    app.choose_menu_item("Link to Note…").unwrap();
+    app.type_text("id:query", "Markdown examples").unwrap();
+    app.submit("id:query").unwrap();
+    app.right_click("id:folder-0").unwrap();
+    app.choose_menu_item("Rename Folder…").unwrap();
+    app.type_text("id:query", "Ideas").unwrap();
+    app.submit("id:query").unwrap();
+    assert!(!dir.join("Drafts").exists());
+    let journal = dir.join("Ideas/Summer/Journal.md");
+    assert_eq!(
+        fs::read_to_string(&journal).unwrap(),
+        "[[/Markdown examples|read this]]"
+    );
+    app.press_key("mod+a").unwrap();
+    app.right_click("id:editor").unwrap();
+    app.choose_menu_item("Insert Date").unwrap();
+    app.press("id:Read").unwrap();
+    let date = Local::now().date_naive().to_string();
+    assert_eq!(fs::read_to_string(&journal).unwrap(), date);
+    app.right_click(&format!("id:reader >> {date} >> nth=1"))
+        .unwrap();
+    app.choose_menu_item("Copy Note Link").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("[[Ideas/Summer/Journal]]"));
+    let lib = Library::open(desk.dir.path().to_owned()).unwrap();
+    assert_eq!(lib.note().unwrap().key, "Ideas/Summer/Journal");
+}
+
+#[test]
+fn trash_menu_checks_the_disk_and_asks_before_sending_a_file_to_the_os() {
+    use nsh_core::file_dialog::FileRequest;
+    let mut desk = Desk::new(Os::MacOs);
+    let app = &mut desk.app;
+    let file = desk.dir.path().join("Personal/Keyboard shortcuts.md");
+    app.on_open_dialog(vec![]).unwrap(); // Record OS file requests without touching the trash.
+    app.answer_dialogs_myself();
+    for changed in [true, false] {
+        app.right_click("id:note-0").unwrap();
+        app.choose_menu_item("Move to Trash…").unwrap();
+        assert!(
+            app.pending_dialog()
+                .unwrap()
+                .title
+                .as_ref()
+                .unwrap()
+                .contains("Keyboard shortcuts")
+        );
+        let original = fs::read_to_string(&file).unwrap();
+        if changed {
+            fs::write(&file, "changed after the prompt opened").unwrap();
+        }
+        app.answer_dialog(nsh_testing::DialogAnswer::Press("Move to Trash".into()))
+            .unwrap();
+        if changed {
+            assert!(app.screen().file_requests().is_empty());
+            fs::write(&file, original).unwrap();
+        } else {
+            assert!(
+                matches!(app.screen().file_requests(), [FileRequest::MoveToTrash(path)] if path == &file)
+            );
+        }
+    }
+}
+
+#[test]
+fn desktop_context_menus_and_keyboard_links_share_the_editor_selection() {
+    for os in [Os::MacOs, Os::Linux, Os::Windows] {
+        let mut desk = Desk::new(os);
+        let app = &mut desk.app;
+        app.right_click("id:note-0").unwrap();
+        app.choose_menu_item("Edit Note").unwrap();
+        app.clear("id:editor").unwrap();
+        app.type_text("id:editor", "example").unwrap();
+        app.press_key("mod+a").unwrap();
+        app.right_click("id:editor").unwrap();
+        app.close_menu().unwrap();
+        app.press_key("mod+l").unwrap();
+        app.type_text("id:query", "Writing in Dusk").unwrap();
+        app.submit("id:query").unwrap();
+        app.right_click("id:editor").unwrap();
+        app.choose_menu_item("Preview").unwrap();
+        app.wait_for("id:reader").unwrap();
+        assert_eq!(
+            fs::read_to_string(desk.dir.path().join("Personal/Keyboard shortcuts.md")).unwrap(),
+            "[[Writing in Dusk|example]]"
+        );
+    }
+}

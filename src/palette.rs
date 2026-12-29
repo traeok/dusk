@@ -1,6 +1,6 @@
 use crate::{
     app::{Command, Controller, bind_key},
-    store::{Library, join},
+    store::{Entry, Library, join, split},
     style::*,
     summary::{self, Model},
 };
@@ -17,12 +17,14 @@ pub(crate) enum Mode {
     New,
     NewIn(usize),
     NewFolder(Option<usize>),
-    Move,
+    Move(usize),
+    Rename(Entry),
+    Extract(Selection),
     Settings,
     Models,
     Projects,
     NewProject,
-    Link,
+    Link(Selection),
 }
 
 #[derive(Clone)]
@@ -99,8 +101,31 @@ fn choices(mode: Mode, query: &str, library: &Library) -> Vec<Choice> {
         }
         return results;
     }
-    if mode == Mode::Move {
-        let current = library.note().map_or("", |note| note.folder());
+    if let Mode::Rename(entry) = mode {
+        let key = project.key(entry);
+        if !query.is_empty() && query != split(key).1 {
+            results.push(Choice::new(
+                Icon::Pen,
+                format!("Rename to “{query}”"),
+                key,
+                Command::Rename(entry, query.into()),
+            ));
+        }
+        return results;
+    }
+    if let Mode::Extract(range) = mode {
+        if !query.is_empty() {
+            results.push(Choice::new(
+                Icon::Link,
+                format!("Extract to “{query}”"),
+                "Replace with link",
+                Command::Extract(range, query.into()),
+            ));
+        }
+        return results;
+    }
+    if let Mode::Move(i) = mode {
+        let current = project.notes[i].folder();
         for folder in std::iter::once("").chain(project.folders.iter().map(String::as_str)) {
             let label = if folder.is_empty() {
                 "Project root"
@@ -112,7 +137,7 @@ fn choices(mode: Mode, query: &str, library: &Library) -> Vec<Choice> {
                     Icon::Folder,
                     label,
                     &project.name,
-                    Command::Move(folder.into()),
+                    Command::Move(i, folder.into()),
                 ));
             }
         }
@@ -152,7 +177,7 @@ fn choices(mode: Mode, query: &str, library: &Library) -> Vec<Choice> {
         .ok();
     let mut matches = Vec::new();
     for (p, group) in library.projects.iter().enumerate() {
-        if p != library.current && mode == Mode::Link {
+        if p != library.current && matches!(mode, Mode::Link(_)) {
             continue;
         }
         for &i in &group.recent {
@@ -187,12 +212,12 @@ fn choices(mode: Mode, query: &str, library: &Library) -> Vec<Choice> {
         )
     });
     if !query.is_empty() && project.find(query).is_none() {
-        let create = if mode == Mode::Link {
+        let create = if let Mode::Link(range) = mode {
             Choice::new(
                 Icon::Link,
                 format!("Link to “{query}”"),
                 "New title",
-                Command::Insert(query.into()),
+                Command::Insert(range, query.into()),
             )
         } else {
             Choice::new(
@@ -207,16 +232,8 @@ fn choices(mode: Mode, query: &str, library: &Library) -> Vec<Choice> {
     for (rank, p, i) in matches {
         let group = &library.projects[p];
         let note = &group.notes[i];
-        let command = if mode == Mode::Link {
-            // Root notes need an explicit path when a sibling could shadow them.
-            let key = if note.folder().is_empty()
-                && library.note().is_some_and(|n| !n.folder().is_empty())
-            {
-                format!("/{}", note.key)
-            } else {
-                note.key.clone()
-            };
-            Command::Insert(key)
+        let command = if let Mode::Link(range) = mode {
+            Command::Insert(range, note.link_key(library.note()))
         } else {
             Command::Open {
                 project: p,
@@ -237,7 +254,7 @@ fn choices(mode: Mode, query: &str, library: &Library) -> Vec<Choice> {
         results.push(Choice::new(image, &note.key, hint, command));
     }
     if results.len() > 1
-        && matches!(results[0].command, Command::Create(_) | Command::Insert(_))
+        && matches!(results[0].command, Command::Create(_) | Command::Insert(..))
         && !query.is_empty()
         && project.find(query).is_none()
     {
@@ -361,7 +378,13 @@ impl Controller {
                 "Folder name",
                 "Type a folder name and press Enter",
             ),
-            Mode::Move => (Icon::Folder, "Move note to…", "No matching folders"),
+            Mode::Rename(_) => (Icon::Pen, "New name", "Edit the name and press Enter"),
+            Mode::Extract(..) => (
+                Icon::Link,
+                "New note title",
+                "Enter a title to replace the selection with a link",
+            ),
+            Mode::Move(_) => (Icon::Folder, "Move note to…", "No matching folders"),
             Mode::Models => (Icon::Spark, "Filter models", "No matching models"),
             Mode::Settings => unreachable!(),
             Mode::Projects => (
@@ -374,7 +397,7 @@ impl Controller {
                 "Project name",
                 "Type a name and press Enter",
             ),
-            Mode::Link => (
+            Mode::Link(_) => (
                 Icon::Link,
                 "Link to a note",
                 "Type a title to insert a link",
@@ -439,8 +462,18 @@ impl Controller {
             });
         }
         bind_key("shift+enter", move || submit(true));
+        let initial = match mode {
+            Mode::Rename(entry) => Some(
+                self.data
+                    .with(|ws| split(ws.library.project().key(entry)).1.to_owned()),
+            ),
+            _ => None,
+        };
         let field = input()
             .test_id("query")
+            .when_some(initial, |s, title| {
+                s.default_value(title).select_text_on_focus(true)
+            })
             .placeholder(prompt)
             .label(prompt)
             .auto_focus(true)
@@ -590,7 +623,7 @@ mod tests {
         let found = choices(Mode::Search, "sunset", &library);
         assert!(matches!(found[0].command, Command::Open {project, ..} if project == other));
         assert!(found.iter().any(|r| r.label == "Harbor"));
-        let local = choices(Mode::Link, "sunset", &library);
+        let local = choices(Mode::Link(Default::default()), "sunset", &library);
         assert!(!local.iter().any(|r| r.label == "Sunset"));
         let unmatched = choices(Mode::Search, "Moonrise", &library);
         assert!(matches!(&unmatched[0].command, Command::Create(title) if title == "Moonrise"));

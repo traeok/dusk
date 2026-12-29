@@ -2,7 +2,7 @@ use crate::{
     palette::Mode,
     preferences::{Preferences, Theme},
     reader::Link,
-    store::Library,
+    store::{Entry, Library},
     summary,
 };
 use anyhow::{Context as _, Result, ensure};
@@ -43,14 +43,17 @@ pub(crate) enum Command {
     Follow(Link),
     AddFolder(String, String),
     ToggleFolder(String),
-    Move(String),
+    Move(usize, String),
+    Rename(Entry, String),
+    Duplicate(usize),
+    Extract(Selection, String),
     Daily(NaiveDate),
     Today,
     Calendar,
     Month(NaiveDate),
     Graph,
     Edit(bool),
-    Insert(String),
+    Insert(Selection, String),
     Toggle(usize),
     Model(Option<String>),
     Summary,
@@ -228,8 +231,18 @@ impl Workspace {
                 let key = p.target(p.active.context("No open note")?, &link)?;
                 return self.navigate(Create(key));
             }
-            Move(folder) => {
-                self.library.project_mut().move_active(&folder)?;
+            Duplicate(i) => {
+                to.note = Some(self.library.project_mut().duplicate(i)?);
+                to.page = Page::Note;
+                edit = true;
+            }
+            Move(i, folder) => {
+                self.library.project_mut().move_note(i, &folder)?;
+                self.load(self.editing);
+                return Ok(());
+            }
+            Rename(entry, title) => {
+                self.library.project_mut().rename(entry, &title)?;
                 self.load(self.editing);
                 return Ok(());
             }
@@ -328,7 +341,7 @@ pub(crate) struct Controller {
     pub summary: Signal<Option<Summary>>,
     pub copied: Signal<bool>,
     main: Stored<desktop::WindowRef>,
-    owner: Owner,
+    pub owner: Owner,
     saving: Stored<Option<Spawned<()>>>,
     summarizing: Stored<Option<Spawned<()>>>,
 }
@@ -483,11 +496,6 @@ impl Controller {
                     .with(|ws| ws.page == Page::Note && ws.library.note().is_some())
             {
                 self.go(Command::Edit(!self.data.with(|ws| ws.editing)));
-            }
-        });
-        bind_key("mod+l", move || {
-            if !self.in_palette() && self.data.with(|ws| ws.editing) {
-                self.go(Command::Palette(Mode::Link));
             }
         });
         bind_key("escape", move || {
@@ -672,6 +680,7 @@ impl Controller {
 
     fn execute(self, cmd: Command) -> Result<()> {
         use Command::*;
+        let refocus = matches!(cmd, Move(..) | Rename(..));
         let mut warning = None;
         match cmd {
             Edit(active) if self.data.with(|ws| ws.editing == active) => return Ok(()),
@@ -740,12 +749,8 @@ impl Controller {
                 self.palette.set(Some(mode));
                 return Ok(());
             }
-            Insert(title) => {
-                self.palette.set(None);
-                self.editor.focus();
-                self.editor.insert_text(format!("[[{title}]]"));
-                return Ok(());
-            }
+            Insert(range, title) => return self.insert_link(range, &title),
+            Extract(range, title) => return self.extract_note(range, &title),
             Model(model) => {
                 if self.configure(|prefs| {
                     if let Some(id) = model {
@@ -778,7 +783,7 @@ impl Controller {
             }
             _ => self.data.with(|ws| -> Result<()> {
                 let previous = ws.location();
-                let remember = matches!(cmd, Move(_) | Open { .. });
+                let remember = matches!(cmd, Move(..) | Rename(..) | Open { .. });
                 ws.navigate(cmd)?;
                 let current = ws.location();
                 // A preference write can fail after the note has already opened.
@@ -812,6 +817,9 @@ impl Controller {
         self.theme
             .set(self.data.with(|ws| ws.library.preferences.theme));
         self.revision.update(|r| *r += 1);
+        if refocus && self.data.with(|ws| ws.editing) {
+            self.editor.focus();
+        }
         Ok(())
     }
 }

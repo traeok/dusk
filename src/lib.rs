@@ -1,12 +1,14 @@
 use nsh_core::{
     desktop::{TitleBarStyle, WindowAttributes, WindowPosition},
     element::{Root, desktop},
-    platform::Appearance,
+    platform::{Appearance, Os},
     prelude::*,
 };
 
 mod app;
 mod calendar;
+mod context_menu;
+mod editor;
 mod graph;
 mod images;
 mod layout;
@@ -36,7 +38,12 @@ fn shell(content: impl Fn() -> View + Clone + 'static) -> AnyElement {
     attrs.min_size = Some(Some(size(px(360.), px(480.))));
     let bar = attrs.title_bar.get_or_insert_default();
     bar.style = TitleBarStyle::Hidden;
-    bar.height = Some(px(52.));
+    bar.height = Some(px(style::TITLE_BAR_HEIGHT));
+    if os() == Os::MacOs {
+        // Match the left margin to the space above the 14-point traffic lights.
+        let inset = px((style::TITLE_BAR_HEIGHT - 14.) / 2.);
+        bar.controls_offset = Some(point(inset, inset));
+    }
     desktop::window()
         .id("notebook")
         .title("Dusk")

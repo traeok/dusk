@@ -1,9 +1,10 @@
 use crate::{
-    app::{Command, Controller, Page, Summary, Workspace},
+    app::{Command, Controller, Page, Summary, Workspace, bind_key},
+    editor::Format,
     palette::Mode,
     preferences::Density,
     reader,
-    store::split,
+    store::{Entry, split},
     style::{Icon as I, *},
 };
 use chrono::{DateTime, Local};
@@ -89,12 +90,8 @@ impl Controller {
 
     fn toolbar(self, ws: &Workspace, pinned: bool, compact: bool) -> impl IntoElement + use<> {
         let ui = colors();
-        let available = window().width.0
-            - if pinned {
-                SIDE
-            } else {
-                desktop::title_bar().left.0
-            };
+        let controls_width = desktop::title_bar().left.0;
+        let available = window().width.0 - if pinned { SIDE } else { controls_width };
         let compact = compact || available < 640.;
         let toggle = tool(
             if self.narrow.get() {
@@ -128,11 +125,14 @@ impl Controller {
             };
         }
         let left = if pinned {
+            // NSH already includes an 8-point gap after the macOS controls.
+            let traffic_lights = os() == nsh_core::platform::Os::MacOs && controls_width > 0.;
             row()
                 .bg(rgb(ui.panel))
                 .h_full()
-                .w(px((SIDE - desktop::title_bar().left.0).max(136.)))
-                .px(px(14.))
+                .w(px((SIDE - controls_width).max(136.)))
+                .pl(px(if traffic_lights { 10. } else { 14. }))
+                .pr(px(14.))
                 .gap(px(9.))
                 .border_r_1()
                 .border_color(rgb(ui.line))
@@ -189,10 +189,12 @@ impl Controller {
             }));
         }
         if ws.page == Page::Note && ws.library.note().is_some() {
-            if !ws.library.project().folders.is_empty() {
+            if let Some(i) = ws.library.project().active
+                && !ws.library.project().folders.is_empty()
+            {
                 right = right.child(
                     tool(I::Move, "Move note", move || {
-                        self.go(Command::Palette(Mode::Move))
+                        self.go(Command::Palette(Mode::Move(i)))
                     })
                     .test_id("move-note"),
                 );
@@ -258,7 +260,7 @@ impl Controller {
             ));
         }
         nsh_base::title_bar()
-            .h(px(52.))
+            .h(px(TITLE_BAR_HEIGHT))
             .bg(rgb(if pinned { ui.panel } else { ui.paper }))
             .child(left)
             .child(right.h_full().bg(rgb(ui.paper)))
@@ -304,6 +306,7 @@ impl Controller {
                 ))
         });
         let mut side = view()
+            .on_context_menu(move |e: &ContextMenuEvent| self.project_menu(e))
             .bg(rgb(ui.panel))
             .border_r_1()
             .border_color(rgb(ui.line))
@@ -470,21 +473,17 @@ impl Controller {
         let roomy = density == Density::Roomy;
         let compact = density == Density::Compact;
         let mut children = std::collections::HashMap::<_, Vec<_>>::new();
-        enum Item {
-            Folder(usize),
-            Note(usize),
-        }
         for (i, path) in project.folders.iter().enumerate() {
             children
                 .entry(split(path).0)
                 .or_default()
-                .push(Item::Folder(i));
+                .push(Entry::Folder(i));
         }
         for &i in &project.recent {
             children
                 .entry(project.notes[i].folder())
                 .or_default()
-                .push(Item::Note(i));
+                .push(Entry::Note(i));
         }
         let mut stack = vec![children.remove("").unwrap_or_default().into_iter()];
         let mut list = view().px(px(14.)).gap(px(if roomy { 3. } else { 2. }));
@@ -496,7 +495,7 @@ impl Controller {
             };
             let indent = (stack.len() - 1).min(5) as f32 * 16.;
             let i = match item {
-                Item::Folder(i) => {
+                Entry::Folder(i) => {
                     let path = &project.folders[i];
                     let open = !project.collapsed.contains(path);
                     if open && let Some(nested) = children.remove(path.as_str()) {
@@ -506,6 +505,7 @@ impl Controller {
                     let arrow = if open { I::Down } else { I::Right };
                     list = list.child(
                         row()
+                            .on_context_menu(move |e: &ContextMenuEvent| self.folder_menu(e, i))
                             .pl(px(indent))
                             .gap(px(1.))
                             .child(
@@ -543,7 +543,7 @@ impl Controller {
                     height += 37.;
                     continue;
                 }
-                Item::Note(i) => i,
+                Entry::Note(i) => i,
             };
             let note = &project.notes[i];
             let selected = ws.page == Page::Note && project.active == Some(i);
@@ -600,6 +600,7 @@ impl Controller {
                 })
             })
             .test_id(&format!("note-{i}"))
+            .on_context_menu(move |e: &ContextMenuEvent| self.note_menu(e, i))
             .h(px(density.height()))
             .items_start()
             .gap(px(if roomy { 10. } else { 8. }))
@@ -679,7 +680,9 @@ impl Controller {
         );
         let editing = ws.editing;
         let backlinks = ws.backlinks.len();
+        let active = ws.library.project().active.unwrap();
         let header = view()
+            .on_context_menu(move |e: &ContextMenuEvent| self.note_menu(e, active))
             .gap(px(12.))
             .mb(px(if small { 22. } else { 30. }))
             .child(
@@ -743,6 +746,13 @@ impl Controller {
         let pad = if small { 20. } else { 48. };
         if editing {
             let selection = stored(Selection::default());
+            if is_desktop() {
+                bind_key("mod+l", move || {
+                    if !self.in_palette() {
+                        self.go(Command::Palette(Mode::Link(selection.get())));
+                    }
+                });
+            }
             return view()
                 .flex_1()
                 .min_h(px(0.))
@@ -754,12 +764,11 @@ impl Controller {
                         .min_h(px(0.))
                         .child(
                             input()
-                                .key(format!(
-                                    "editor-{}-{}",
-                                    ws.library.current,
-                                    ws.library.project().active.unwrap()
-                                ))
+                                .key(format!("editor-{}-{}", ws.library.current, active))
                                 .test_id("editor")
+                                .on_context_menu(move |e: &ContextMenuEvent| {
+                                    self.editor_menu(e, selection.get())
+                                })
                                 .label("Markdown editor")
                                 .element_ref(&self.editor)
                                 .multiline(true)
@@ -835,6 +844,7 @@ impl Controller {
         }
         scroll()
             .test_id("reader")
+            .on_context_menu(move |e: &ContextMenuEvent| self.note_menu(e, active))
             .key(format!("reader-{}-{}", ws.library.current, note.key))
             .flex_1()
             .child(view().px(px(pad)).items_center().pb(px(60.)).child(article))
@@ -853,19 +863,7 @@ impl Controller {
         ] {
             tools = tools.child(
                 tool(icon, title, move || {
-                    let range = selection.get();
-                    let Some(replacement) = self
-                        .data
-                        .with(|ws| wrapped_selection(&ws.draft, range, marker))
-                    else {
-                        return;
-                    };
-                    self.editor.focus();
-                    self.editor.set_selection(range.start, range.end);
-                    self.editor.insert_text(replacement);
-                    let shift = marker.len() as u32;
-                    self.editor
-                        .set_selection(range.start + shift, range.end + shift);
+                    self.format(selection.get(), Format::Inline(marker));
                 })
                 .test_id(title)
                 .w(button_width)
@@ -878,7 +876,7 @@ impl Controller {
                 tool(
                     I::Link,
                     format!("Insert link   {}", shortcut("L")),
-                    move || self.go(Command::Palette(Mode::Link)),
+                    move || self.go(Command::Palette(Mode::Link(selection.get()))),
                 )
                 .test_id("insert-link")
                 .w(button_width)
@@ -955,34 +953,3 @@ impl Controller {
 
 // Native input offsets are UTF-16. Only replace a selection if both ends
 // still fall on character boundaries in the current draft.
-fn wrapped_selection(draft: &str, selection: Selection, marker: &str) -> Option<String> {
-    let mut offset = 0;
-    let mut start = None;
-    for (byte, ch) in draft
-        .char_indices()
-        .chain(std::iter::once((draft.len(), '\0')))
-    {
-        if offset == selection.start {
-            start = Some(byte);
-        }
-        if offset == selection.end {
-            return Some(format!("{marker}{}{marker}", &draft[start?..byte]));
-        }
-        offset += ch.len_utf16() as u32;
-    }
-    None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn formats_unicode_selections_and_empty_carets() {
-        let format = |start, end| wrapped_selection("🍏 café", Selection { start, end }, "**");
-        assert_eq!(format(3, 7).as_deref(), Some("**café**"));
-        assert_eq!(format(7, 7).as_deref(), Some("****"));
-        assert!(format(1, 2).is_none());
-        assert!(format(2, 8).is_none());
-    }
-}

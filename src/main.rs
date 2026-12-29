@@ -7,7 +7,12 @@ use nsh_platform_macos as native;
 #[cfg(target_os = "windows")]
 use nsh_platform_windows as native;
 
+#[cfg(target_os = "macos")]
+mod mac_editor;
+
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "macos")]
+    let _editor_menu = mac_editor::EditorMenu::install();
     let options = native::AppOptions {
         title: "Dusk".into(),
         app_id: "app.dusk.notes".into(),

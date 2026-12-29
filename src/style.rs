@@ -99,6 +99,7 @@ pub(crate) fn colors() -> Colors {
 
 pub const COLUMN: f32 = 680.;
 pub const SIDE: f32 = 270.;
+pub const TITLE_BAR_HEIGHT: f32 = 52.;
 
 #[cfg(target_os = "macos")]
 pub const SERIF: &str = "Iowan Old Style";

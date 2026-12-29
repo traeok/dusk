@@ -34,6 +34,24 @@ impl Note {
         split(&self.key).0
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn wiki_link(&self) -> String {
+        format!("[[{}]]", self.link_key(None))
+    }
+
+    pub fn link_key(&self, from: Option<&Note>) -> String {
+        // A bare title resolves to a sibling first. Qualify links copied for
+        // an unknown destination as well as links from inside a folder.
+        if self.folder().is_empty() && from.is_none_or(|n| !n.folder().is_empty()) {
+            format!("/{}", self.key)
+        } else {
+            self.key.clone()
+        }
+    }
+
     fn load(path: PathBuf, key: String) -> Result<Self> {
         let body =
             fs::read_to_string(&path).with_context(|| format!("Reading {}", path.display()))?;
@@ -81,6 +99,16 @@ fn write_file(path: &Path, contents: &[u8], replace: bool) -> Result<()> {
     Ok(())
 }
 
+// On a case-insensitive volume, a change in capitalization names the
+// original file. Never follow a symlink at the destination for this check.
+fn same_path(source: &Path, dest: &Path) -> Result<bool> {
+    Ok(
+        dest.try_exists()?
+            && !dest.is_symlink()
+            && source.canonicalize()? == dest.canonicalize()?,
+    )
+}
+
 pub(crate) fn validate(name: &str) -> Result<()> {
     ensure!(!name.is_empty(), "Enter a name");
     ensure!(
@@ -123,6 +151,12 @@ pub(crate) fn join(folder: &str, name: &str) -> String {
 
 pub(crate) fn split(key: &str) -> (&str, &str) {
     key.rsplit_once('/').unwrap_or(("", key))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Entry {
+    Folder(usize),
+    Note(usize),
 }
 
 pub(crate) struct Project {
@@ -325,30 +359,113 @@ impl Project {
         Ok(i)
     }
 
-    pub fn move_active(&mut self, folder: &str) -> Result<()> {
-        let i = self.active.context("No open note")?;
-        let note = &self.notes[i];
-        if folder == note.folder() {
-            return Ok(());
-        }
-        let key = join(folder, note.title());
-        ensure!(
-            self.find(&key).is_none(),
-            "A note with that title already exists in this folder"
-        );
-        let dest = self
-            .check_folder(folder)?
-            .join(note.path.file_name().unwrap());
+    pub fn checked_note(&self, i: usize) -> Result<&Note> {
+        let note = self.notes.get(i).context("Note no longer exists")?;
         self.check_folder(note.folder())?;
         ensure!(note.path.symlink_metadata()?.is_file(), "Invalid note file");
-        // Linking first preserves metadata and atomically refuses any existing destination.
-        fs::hard_link(&note.path, &dest).context("Cannot move note to this folder")?;
-        if let Err(e) = fs::remove_file(&note.path) {
-            let _ = fs::remove_file(dest);
-            return Err(e).context("Cannot remove the original note");
+        ensure!(
+            fs::read_to_string(&note.path)? == note.body,
+            "The file changed outside Dusk. Refresh before continuing."
+        );
+        Ok(note)
+    }
+
+    pub fn duplicate(&mut self, i: usize) -> Result<usize> {
+        let note = self.checked_note(i)?;
+        let mut key = format!("{} (copy)", note.key);
+        let mut count = 2;
+        while self.find(&key).is_some() {
+            key = format!("{} (copy {count})", note.key);
+            count += 1;
+        }
+        self.create(&key, &note.body.clone())
+    }
+
+    pub fn move_note(&mut self, i: usize, folder: &str) -> Result<()> {
+        let title = self.notes[i].title().to_owned();
+        self.relocate(i, folder, &title)
+    }
+
+    pub fn key(&self, entry: Entry) -> &str {
+        match entry {
+            Entry::Note(i) => &self.notes[i].key,
+            Entry::Folder(i) => &self.folders[i],
+        }
+    }
+
+    pub fn rename(&mut self, entry: Entry, title: &str) -> Result<()> {
+        validate(title)?;
+        let old = self.key(entry).to_owned();
+        let parent = split(&old).0;
+        if let Entry::Note(i) = entry {
+            return self.relocate(i, parent, title);
+        }
+
+        let new = join(parent, title);
+        let source = self.check_folder(&old)?;
+        let dest = self.check_folder(parent)?.join(title);
+        let folded = new.to_lowercase();
+        ensure!(
+            !self
+                .folders
+                .iter()
+                .any(|s| *s != old && s.to_lowercase() == folded)
+                && (!dest.try_exists()? || same_path(&source, &dest)?),
+            "A folder or file with that name already exists"
+        );
+        fs::rename(&source, &dest).context("Cannot rename folder")?;
+
+        // Keep note indices stable for navigation history and the open editor.
+        let prefix = format!("{old}/");
+        for key in &mut self.folders {
+            if *key == old || key.starts_with(&prefix) {
+                let collapsed = self.collapsed.remove(key);
+                key.replace_range(..old.len(), &new);
+                if collapsed {
+                    self.collapsed.insert(key.clone());
+                }
+            }
+        }
+        self.folders.sort_by_cached_key(|f| f.to_lowercase());
+        for note in &mut self.notes {
+            if note.key.starts_with(&prefix) {
+                note.key.replace_range(..old.len(), &new);
+                note.path = dest.join(note.path.strip_prefix(&source).unwrap());
+            }
+        }
+        self.index();
+        Ok(())
+    }
+
+    fn relocate(&mut self, i: usize, folder: &str, title: &str) -> Result<()> {
+        let note = self.checked_note(i)?;
+        let key = join(folder, title);
+        if key == note.key {
+            return Ok(());
+        }
+        ensure!(
+            self.find(&key).is_none_or(|existing| existing == i),
+            "A note with that title already exists in this folder"
+        );
+        let ext = note
+            .path
+            .extension()
+            .context("Missing Markdown extension")?
+            .to_string_lossy();
+        let dest = self.check_folder(folder)?.join(format!("{title}.{ext}"));
+        if same_path(&note.path, &dest)? {
+            fs::rename(&note.path, &dest).context("Cannot rename note")?;
+        } else {
+            // Linking first preserves metadata and atomically refuses any existing destination.
+            fs::hard_link(&note.path, &dest).context("Cannot move or rename note")?;
+            if let Err(e) = fs::remove_file(&note.path) {
+                let _ = fs::remove_file(dest);
+                return Err(e).context("Cannot remove the original note");
+            }
         }
         self.notes[i].path = dest;
         self.notes[i].key = key;
+        self.notes[i].date = DateFormat::parse(title);
         self.index();
         self.expand(folder);
         Ok(())
@@ -425,6 +542,7 @@ pub(crate) struct Library {
 
 impl Library {
     pub fn open(root: PathBuf) -> Result<Self> {
+        let root = std::path::absolute(root)?;
         fs::create_dir_all(&root).with_context(|| format!("Creating {}", root.display()))?;
         let mut selection: Selection = fs::read(root.join(".dusk.json"))
             .ok()
@@ -640,6 +758,33 @@ mod tests {
     }
 
     #[test]
+    fn renaming_keeps_the_tree_and_dates_in_sync_and_refuses_collisions() -> Result<()> {
+        let temp = tempdir()?;
+        let mut lib = Library::open(temp.path().to_owned())?;
+        let p = lib.project_mut();
+        p.add_folder("", "drafts")?;
+        p.add_folder("drafts", "Art")?;
+        p.add_folder("", "Travel")?;
+        let i = p.create("drafts/Art/sketch", "drawing")?;
+        p.create("drafts/Art/Notes", "existing")?;
+        p.collapsed.insert("drafts/Art".into());
+        assert!(p.rename(Entry::Folder(0), "Travel").is_err());
+        p.rename(Entry::Folder(0), "Drafts")?;
+        assert!(p.collapsed.contains("Drafts/Art"));
+        p.rename(Entry::Note(i), "Sketch")?;
+        assert_eq!(p.notes[i].key, "Drafts/Art/Sketch");
+        assert!(p.rename(Entry::Note(i), "Notes").is_err());
+        p.rename(Entry::Note(i), "2026-12-29")?;
+        assert_eq!(p.daily(DateFormat::parse("2026-12-29").unwrap()), Some(i));
+        assert_eq!(fs::read_to_string(p.notes[i].path())?, "drawing");
+        assert_eq!(
+            fs::read_to_string(p.dir.join("Drafts/Art/Notes.md"))?,
+            "existing"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn graph_follows_real_local_links_after_edits() -> Result<()> {
         let temp = tempdir()?;
         let mut lib = Library::open(temp.path().to_owned())?;
@@ -699,10 +844,10 @@ mod tests {
         assert!(p.target(index, &p.notes[index].links[0]).is_err());
         assert!(p.target(source, &p.notes[source].links[4]).is_err());
         p.active = Some(other);
-        assert!(p.move_active("Travel").is_err());
+        assert!(p.move_note(other, "Travel").is_err());
         assert_eq!(fs::read_to_string(root.join("Travel/Ideas.md"))?, "away");
         assert_eq!(fs::read_to_string(root.join("Home/Ideas.md"))?, "here");
-        p.move_active("Travel/Maps")?;
+        p.move_note(other, "Travel/Maps")?;
         p.save("moved".into())?;
         lib.remember()?;
         let lib = Library::open(temp.path().to_owned())?;
@@ -768,7 +913,7 @@ mod tests {
         assert!(p.create("Local/Other", "").is_err());
         assert!(p.save("changed".into()).is_err());
         assert!(p.add_folder("Local", "test").is_err());
-        assert!(p.move_active("").is_err());
+        assert!(p.move_note(p.active.unwrap(), "").is_err());
         assert_eq!(
             fs::read_to_string(outside.path().join("Secret.md"))?,
             "external"

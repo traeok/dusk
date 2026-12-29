@@ -43,6 +43,23 @@ project with three example notes. Open **Writing in Dusk** and follow the
 **Markdown examples** link. In **Edit**, select a phrase and use the toolbar
 to format it. Switch to **Read** to check off a task or copy a code block.
 
+## Right-click menus
+
+Right-click a note or folder in the sidebar to work on it without opening
+it first. You can rename a folder, create a subfolder, move or duplicate a
+note, copy its wiki link or file path, or reveal it in your file manager.
+**Move to Trash** asks for confirmation before sending a note to the system
+trash. Right-click the project name or empty sidebar space for project actions.
+
+In **Edit**, right-click a selection to toggle Markdown formatting or choose
+**Turn Into** to convert whole lines to a heading, list, checklist or quote.
+**Link to Note** keeps the selected words as the link label. **Extract to
+New Note** saves the selection in a new file beside the original and replaces
+it with a wiki link. Undo restores the text and keeps the new file.
+
+In **Read**, right-click the text to copy the original Markdown, copy a link
+to the note or switch to editing. On macOS, Control-click also opens these menus.
+
 ## Your notes on disk
 
 Dusk creates its library under your system’s Documents folder, falling back
@@ -83,8 +100,8 @@ cargo run --locked
 a folder. Each folder has its own buttons for adding subfolders and notes.
 Click a folder to collapse or expand it. To move an open note, use **Move note**
 in the toolbar and choose a folder or **Project root**. This moves the Markdown
-file. Check any relative links or images after a move, since Dusk leaves the
-Markdown unchanged.
+file. After a move or rename, check links and image paths in affected notes.
+Dusk leaves the Markdown unchanged.
 
 **Edit with other tools.** Dusk saves atomically after a pause in typing, on
 navigation, and when the window loses focus or closes. Reload to pick up

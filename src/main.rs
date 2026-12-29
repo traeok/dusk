@@ -10,7 +10,25 @@ use nsh_platform_windows as native;
 #[cfg(target_os = "macos")]
 mod mac_editor;
 
+#[cfg(target_os = "macos")]
+fn set_app_icon() {
+    use native::{
+        objc2::{AnyThread, MainThreadMarker},
+        objc2_app_kit::{NSApplication, NSImage},
+        objc2_foundation::NSData,
+    };
+
+    let mt = MainThreadMarker::new().expect("Dusk starts on the main thread");
+    let data = NSData::with_bytes(include_bytes!("../assets/icon.png"));
+    if let Some(icon) = NSImage::initWithData(NSImage::alloc(), &data) {
+        // SAFETY: AppKit receives a valid image on the main thread.
+        unsafe { NSApplication::sharedApplication(mt).setApplicationIconImage(Some(&icon)) };
+    }
+}
+
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "macos")]
+    set_app_icon();
     #[cfg(target_os = "macos")]
     let _editor_menu = mac_editor::EditorMenu::install();
     let options = native::AppOptions {

@@ -138,7 +138,7 @@ impl Graph {
             .notes
             .iter()
             .map(|n| Node {
-                title: n.title.replace(['\n', '\r'], " "),
+                title: n.key.replace(['\n', '\r'], " "),
                 degree: 0,
                 position: Point::default(),
                 center: Point::default(),
@@ -179,7 +179,7 @@ impl Graph {
             .map(|(i, _)| i)
     }
 
-    fn draw(&mut self, cam: Camera) -> Painter {
+    fn draw(&mut self, cam: Camera, ui: Colors) -> Painter {
         let area = bounds(Point::default(), cam.viewport);
         let w = cam.viewport.width.0;
         let h = cam.viewport.height.0;
@@ -198,7 +198,7 @@ impl Graph {
         for highlighted in [false, true] {
             pen = pen
                 .begin_path()
-                .stroke_style(rgb(if highlighted { 0x9a83cf } else { 0x494859 }))
+                .stroke_style(rgb(if highlighted { ui.accent } else { ui.line }))
                 .line_width(if highlighted { 1.6 } else { 1. });
             for &(a, b) in &self.edges {
                 if (focus == Some(a) || focus == Some(b)) != highlighted {
@@ -236,11 +236,11 @@ impl Graph {
             }
             let marked = Some(i) == focus;
             let ink = if marked {
-                ACCENT
+                ui.accent
             } else if node.neighbor {
-                TEXT
+                ui.text
             } else {
-                MUTED
+                ui.muted
             };
             let r = if marked {
                 8.
@@ -250,7 +250,7 @@ impl Graph {
             if marked {
                 pen = pen
                     .begin_path()
-                    .fill_style(rgb(0x3b334f))
+                    .fill_style(rgb(ui.highlight))
                     .arc(c.x, c.y, 17., 0., std::f32::consts::TAU)
                     .fill();
             }
@@ -291,11 +291,11 @@ impl Graph {
             }
             taken.push(rect);
             pen = pen
-                .fill_style(rgb(PAPER))
+                .fill_style(rgb(ui.paper))
                 .begin_path()
                 .round_rect(rect, px(6.))
                 .fill()
-                .fill_style(rgb(if emphasis { ACCENT } else { SECONDARY }))
+                .fill_style(rgb(if emphasis { ui.accent } else { ui.secondary }))
                 .fill_text_max_width(&n.title, x, y, px(width.max(1.)));
         }
         pen
@@ -304,14 +304,15 @@ impl Graph {
 
 impl Controller {
     pub fn graph(self, ws: &Workspace) -> View {
+        let ui = colors();
         if ws.library.project().notes.is_empty() {
             return view()
                 .flex_1()
                 .items_center()
                 .justify_center()
                 .gap(px(18.))
-                .child(Icon::Graph.draw(34., ACCENT))
-                .child(label("No notes to connect yet", 18., TEXT))
+                .child(Icon::Graph.draw(34., ui.accent))
+                .child(label("No notes to connect yet", 18., ui.text))
                 .child(primary("New note", Icon::Plus, move || {
                     self.go(Command::Palette(crate::palette::Mode::New))
                 }));
@@ -323,7 +324,7 @@ impl Controller {
             ..Default::default()
         });
         let drag = stored(None);
-        let surface = canvas(move || graph.with(|g| g.draw(cam.get())))
+        let surface = canvas(move || graph.with(|g| g.draw(cam.get(), ui)))
             .test_id("network")
             .size_full()
             .on_layout(move |b: &Bounds<Points>| cam.update(|c| c.viewport = b.size))
@@ -378,7 +379,7 @@ impl Controller {
             .bottom(px(20.))
             .right(px(20.))
             .p(px(3.))
-            .bg(rgb(SURFACE))
+            .bg(rgb(ui.surface))
             .rounded(px(10.))
             .child(tool(Icon::Minus, "Zoom out", move || zoom(0.8)))
             .child(
@@ -392,7 +393,7 @@ impl Controller {
                 .child(
                     text(move || SharedString::from(format!("{:.0}%", cam.get().zoom * 100.)))
                         .text_size(px(13.))
-                        .text_color(rgb(SECONDARY)),
+                        .text_color(rgb(ui.secondary)),
                 ),
             )
             .child(tool(Icon::Plus, "Zoom in", move || zoom(1.25)));
@@ -413,7 +414,7 @@ impl Controller {
                         }),
                         None => "Drag to pan   ·   Scroll to zoom   ·   Click to open".into(),
                     };
-                    label(hint, 12., MUTED)
+                    label(hint, 12., ui.muted)
                         .absolute()
                         .left(px(24.))
                         .bottom(px(31.))

@@ -2,20 +2,101 @@ use chrono::{DateTime, Local};
 use nsh_core::{element::ImageSrc, prelude::*};
 use std::time::SystemTime;
 
-pub const PANEL: u32 = 0x14141c;
-pub const PAPER: u32 = 0x1b1b23;
-pub const SURFACE: u32 = 0x24242f;
-pub const LINE: u32 = 0x30303c;
-pub const TEXT: u32 = 0xf4f2f7;
-pub const PROSE: u32 = 0xd7d6df;
-pub const SECONDARY: u32 = 0xc6c4d1;
-pub const MUTED: u32 = 0x9795a9;
-pub const QUIET: u32 = 0x69687b;
-pub const ACCENT: u32 = 0xc3b2ff;
-pub const HIGHLIGHT: u32 = 0x343047;
-pub const WARM: u32 = 0xffc49e;
-pub const GREEN: u32 = 0x94d3ba;
-pub const HOVER: u32 = 0xffffff0c;
+use crate::preferences::{DateFormat, Theme};
+
+#[derive(Clone, Copy)]
+pub(crate) struct Colors {
+    pub panel: u32,
+    pub paper: u32,
+    pub surface: u32,
+    pub line: u32,
+    pub text: u32,
+    pub prose: u32,
+    pub secondary: u32,
+    pub muted: u32,
+    pub quiet: u32,
+    pub accent: u32,
+    pub highlight: u32,
+    pub warm: u32,
+    pub green: u32,
+    pub hover: u32,
+}
+
+impl Theme {
+    pub fn colors(self) -> Colors {
+        match self {
+            Self::Dusk => Colors {
+                panel: 0x14141c,
+                paper: 0x1b1b23,
+                surface: 0x24242f,
+                line: 0x30303c,
+                text: 0xf4f2f7,
+                prose: 0xd7d6df,
+                secondary: 0xc6c4d1,
+                muted: 0x9795a9,
+                quiet: 0x69687b,
+                accent: 0xc3b2ff,
+                highlight: 0x343047,
+                warm: 0xffc49e,
+                green: 0x94d3ba,
+                hover: 0xffffff0c,
+            },
+            Self::Aurora => Colors {
+                panel: 0x0e1c23,
+                paper: 0x14252c,
+                surface: 0x1c323a,
+                line: 0x2b444c,
+                text: 0xe9faf5,
+                prose: 0xcde2e0,
+                secondary: 0xb6d3d2,
+                muted: 0x8faeb3,
+                quiet: 0x64848e,
+                accent: 0x81e1ce,
+                highlight: 0x24464c,
+                warm: 0xffcf96,
+                green: 0xb0dd8c,
+                hover: 0xc6fff610,
+            },
+            Self::Ember => Colors {
+                panel: 0x21181d,
+                paper: 0x2a2024,
+                surface: 0x35292e,
+                line: 0x49353c,
+                text: 0xfff3ea,
+                prose: 0xe8d7ce,
+                secondary: 0xdbc3bd,
+                muted: 0xb2989a,
+                quiet: 0x8f737a,
+                accent: 0xffae89,
+                highlight: 0x523638,
+                warm: 0xffd285,
+                green: 0xb7d8a9,
+                hover: 0xffe4d411,
+            },
+            Self::Linen => Colors {
+                panel: 0xf1ece2,
+                paper: 0xfffcf5,
+                surface: 0xf8f4eb,
+                line: 0xdcd5c6,
+                text: 0x282c29,
+                prose: 0x383a35,
+                secondary: 0x4b514a,
+                muted: 0x686b62,
+                quiet: 0x85897d,
+                accent: 0x22685d,
+                highlight: 0xdce9de,
+                warm: 0xa34c28,
+                green: 0x32744f,
+                hover: 0x28443a11,
+            },
+        }
+    }
+}
+
+pub(crate) fn colors() -> Colors {
+    use_context::<Colors>().unwrap_or_else(|| Theme::Dusk.colors())
+}
+
 pub const COLUMN: f32 = 680.;
 pub const SIDE: f32 = 270.;
 
@@ -41,13 +122,15 @@ pub fn spacer() -> View {
     view().flex_1()
 }
 pub fn rule() -> View {
-    view().h(px(1.)).bg(rgb(LINE)).flex_shrink_0()
+    let ui = colors();
+    view().h(px(1.)).bg(rgb(ui.line)).flex_shrink_0()
 }
 pub fn label(s: impl Into<SharedString>, size: f32, ink: u32) -> Text {
     text(s.into()).text_size(px(size)).text_color(rgb(ink))
 }
 
 pub fn button(hint: impl Into<SharedString>, action: impl Fn() + 'static) -> View {
+    let ui = colors();
     let hint = hint.into();
     row()
         .h(px(34.))
@@ -62,34 +145,37 @@ pub fn button(hint: impl Into<SharedString>, action: impl Fn() + 'static) -> Vie
                 .px(px(9.))
                 .py(px(5.))
                 .rounded(px(6.))
-                .bg(rgb(LINE))
-                .child(label(hint, 12., TEXT))
+                .bg(rgb(ui.line))
+                .child(label(hint, 12., ui.text))
                 .into_element(),
         )
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(HOVER)))
-        .active(|s| s.bg(rgba(0xffffff18)))
+        .hover(|s| s.bg(rgba(ui.hover)))
+        .active(|s| s.bg(rgb(ui.highlight)))
         .on_press(action)
 }
 
 pub fn tool(icon: Icon, hint: impl Into<SharedString>, action: impl Fn() + 'static) -> View {
+    let ui = colors();
     button(hint, action)
         .w(px(34.))
-        .child(icon.draw(17., SECONDARY))
+        .child(icon.draw(17., ui.secondary))
 }
 
 pub fn primary(title: &'static str, icon: Icon, action: impl Fn() + 'static) -> View {
+    let ui = colors();
     button(title, action)
-        .bg(rgb(ACCENT))
+        .bg(rgb(ui.accent))
         .px(px(14.))
-        .hover(|s| s.bg(rgb(0xd5c9ff)))
-        .active(|s| s.bg(rgb(0xb2a0ec)))
-        .child(icon.draw(16., PANEL))
-        .child(label(title, 13.5, PANEL).font_weight(FontWeight::SEMIBOLD))
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.8))
+        .child(icon.draw(16., ui.panel))
+        .child(label(title, 13.5, ui.panel).font_weight(FontWeight::SEMIBOLD))
 }
 
 pub fn key(s: impl Into<SharedString>) -> Text {
-    label(s, 11.5, MUTED).font_weight(FontWeight::MEDIUM)
+    let ui = colors();
+    label(s, 11.5, ui.muted).font_weight(FontWeight::MEDIUM)
 }
 
 pub fn mark(size: f32) -> impl IntoElement {
@@ -97,10 +183,32 @@ pub fn mark(size: f32) -> impl IntoElement {
         .w(px(size))
         .h(px(size))
 }
-pub fn hills() -> impl IntoElement {
-    svg(ImageSrc::svg_markup(include_str!("../assets/horizon.svg")))
-        .w(px(SIDE))
-        .h(px(142.))
+pub fn hills(theme: Theme) -> impl IntoElement {
+    // Preserve the original sunset for Dusk. Recolor the sky and successive
+    // ridges together so the illustration fades into the sidebar at both ends.
+    let original = [
+        "29263f", "765671", "dd9787", "725773", "514362", "39334f", "2b283e", "201e2d",
+    ];
+    let shades = match theme {
+        Theme::Dusk => original,
+        Theme::Aurora => [
+            "163445", "397676", "e4b190", "516f79", "315663", "1c4351", "153543", "122934",
+        ],
+        Theme::Ember => [
+            "412731", "965052", "ef905d", "925055", "6a3a42", "522d39", "3b242c", "302027",
+        ],
+        Theme::Linen => [
+            "eee6d8", "efd2b5", "ffc18f", "92a49a", "77918a", "54796e", "92ab9c", "c8d6c6",
+        ],
+    };
+    let mut art = include_str!("../assets/horizon.svg").to_owned();
+    if theme != Theme::Dusk {
+        art = art.replace("#14141c", &format!("#{:06x}", theme.colors().panel));
+        for (from, to) in original.into_iter().zip(shades) {
+            art = art.replace(from, to);
+        }
+    }
+    svg(ImageSrc::svg_markup(&art)).w(px(SIDE)).h(px(142.))
 }
 
 #[derive(Copy, Clone)]
@@ -114,6 +222,8 @@ pub enum Icon {
     Folder,
     NewFolder,
     Refresh,
+    Move,
+    Settings,
     Down,
     Left,
     Right,
@@ -155,6 +265,10 @@ impl Icon {
             Self::NewFolder => {
                 "M4 5h5l2 2h9q1.5 0 1.5 2v9q0 2-2 2h-15q-2 0-2-2V7Q2.5 5 4 5ZM9 13h6m-3-3v6"
             }
+            Self::Move => "M3 11V6q0-2 2-2h5l2 3h7q2 0 2 2v9q0 2-2 2h-8M2 16h11m-4-4 4 4-4 4",
+            Self::Settings => {
+                "M9.5 3 10 1.8h4L15 5l2 .9 3-1 2 3.5-2.4 2.4v2.4l2.4 2.4-2 3.5-3-1-2 .9-1 3.2h-4L9 19l-2-.9-3 1-2-3.5 2.4-2.4v-2.4L2 8.4l2-3.5 3 1L9 5ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0"
+            }
             Self::Refresh => "M20 10a8 8 0 0 0-14-3L4 10m0-6v6h6M4 14a8 8 0 0 0 14 3l2-3m0 6v-6h-6",
             Self::Down => "m6 9 6 6 6-6",
             Self::Left => "m15 5-7 7 7 7",
@@ -192,7 +306,7 @@ pub(crate) fn plural(count: usize, word: &str) -> String {
     format!("{count} {word}{}", if count == 1 { "" } else { "s" })
 }
 
-pub(crate) fn relative_time(time: SystemTime) -> String {
+pub(crate) fn relative_time(time: SystemTime, format: DateFormat) -> String {
     let now = Local::now();
     let then: DateTime<Local> = time.into();
     let delta = now.signed_duration_since(then);
@@ -204,10 +318,8 @@ pub(crate) fn relative_time(time: SystemTime) -> String {
         format!("{}h", delta.num_hours())
     } else if then.date_naive() == now.date_naive() - chrono::Duration::days(1) {
         "Yest".to_owned()
-    } else if then.format("%Y").to_string() == now.format("%Y").to_string() {
-        then.format("%b %-d").to_string()
     } else {
-        then.format("%b %Y").to_string()
+        format.format(then.date_naive())
     }
 }
 

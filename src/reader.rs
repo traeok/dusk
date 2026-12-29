@@ -16,7 +16,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-pub fn body(source: &str, dir: &Path, app: Controller) -> impl IntoElement + use<> {
+pub fn body(source: &str, dir: &Path, folder: &str, app: Controller) -> impl IntoElement + use<> {
     let mut display = DisplaySource::default();
     if source.contains("[[") {
         references(source, |item| {
@@ -28,21 +28,53 @@ pub fn body(source: &str, dir: &Path, app: Controller) -> impl IntoElement + use
     let (markdown, offsets) = display.finish(source);
     let tasks = task_offsets(&markdown, &offsets);
     let project = dir.to_owned();
+    let folder = folder.to_owned();
+    let ui = crate::style::colors();
     let classes = TextViewClasses {
-        root: Some("text-[16px] leading-[27px] text-[#d7d6df] gap-[15px]".into()),
-        heading: Some("font-semibold text-[#f4f2f7]".into()),
+        root: Some(
+            format!(
+                "text-[16px] leading-[27px] text-[#{:06x}] gap-[15px]",
+                ui.prose
+            )
+            .into(),
+        ),
+        heading: Some(format!("font-semibold text-[#{:06x}]", ui.text).into()),
         heading1: Some("text-[26px] leading-[34px] mt-[14px]".into()),
         heading2: Some("text-[21px] leading-[28px] mt-[12px]".into()),
         heading3: Some("text-[18px] leading-[26px] mt-[8px]".into()),
-        link: Some("text-[#c3b2ff] no-underline hover:underline".into()),
-        strong: Some("font-semibold text-[#f4f2f7]".into()),
-        task_marker: Some("border-[#9795a9] rounded-[4px]".into()),
-        task_marker_checked: Some("bg-[#c3b2ff] border-[#c3b2ff] text-[#14141c]".into()),
-        code: Some("bg-[#302c41] text-[#cfbfff] rounded-[4px] text-[14px]".into()),
-        code_block: Some("bg-[#14141c] border-[#363540] rounded-[10px]".into()),
-        blockquote: Some("border-[#ab96ec] pl-[16px] text-[#c6c4d1]".into()),
-        table_head: Some("bg-[#262631]".into()),
-        table_cell: Some("border-[#393844]".into()),
+        link: Some(format!("text-[#{:06x}] no-underline hover:underline", ui.accent).into()),
+        strong: Some(format!("font-semibold text-[#{:06x}]", ui.text).into()),
+        task_marker: Some(format!("border-[#{:06x}] rounded-[4px]", ui.muted).into()),
+        task_marker_checked: Some(
+            format!(
+                "bg-[#{:06x}] border-[#{:06x}] text-[#{:06x}]",
+                ui.accent, ui.accent, ui.panel
+            )
+            .into(),
+        ),
+        code: Some(
+            format!(
+                "bg-[#{:06x}] text-[#{:06x}] rounded-[4px] text-[14px]",
+                ui.highlight, ui.accent
+            )
+            .into(),
+        ),
+        code_block: Some(
+            format!(
+                "bg-[#{:06x}] border-[#{:06x}] rounded-[10px]",
+                ui.panel, ui.line
+            )
+            .into(),
+        ),
+        blockquote: Some(
+            format!(
+                "border-[#{:06x}] pl-[16px] text-[#{:06x}]",
+                ui.accent, ui.secondary
+            )
+            .into(),
+        ),
+        table_head: Some(format!("bg-[#{:06x}]", ui.surface).into()),
+        table_cell: Some(format!("border-[#{:06x}]", ui.line).into()),
         ..Default::default()
     };
     text_view()
@@ -57,15 +89,20 @@ pub fn body(source: &str, dir: &Path, app: Controller) -> impl IntoElement + use
         })
         .on_link_press(move |event: &TextViewLinkPressEvent| {
             let url = &event.url;
-            if let Some(title) = markdown_target(url) {
-                app.go(Command::Create(title));
+            if let Some(link) = link_target(url) {
+                app.go(Command::Follow(link));
             } else if web_url(url) {
                 drop(open_url(url.to_string()));
             }
         })
         .render_image(
             move |InContext(image, _): &InContext<Image, TextViewImageContext>| {
-                crate::images::render(image.src.clone(), image.alt.clone(), project.clone())
+                crate::images::render(
+                    image.src.clone(),
+                    image.alt.clone(),
+                    project.clone(),
+                    folder.clone(),
+                )
             },
         )
 }
@@ -126,22 +163,32 @@ fn strip_md(path: &str) -> Option<&str> {
     extension.eq_ignore_ascii_case("md").then_some(stem)
 }
 
-fn title(stem: &str) -> Option<&str> {
-    let name = stem.rsplit(['/', '\\']).next()?.trim();
-    (!matches!(name, "" | "." | "..") && !name.contains(':')).then_some(name)
+fn title(path: &str) -> Option<&str> {
+    let name = path.rsplit(['/', '\\']).next()?.trim();
+    (!matches!(name, "" | "." | "..") && !path.contains([':', '\0'])).then_some(path)
 }
 
-fn markdown_target(url: &str) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Link {
+    Wiki(String),
+    Markdown(String),
+}
+
+fn link_target(url: &str) -> Option<Link> {
+    if let Some(target) = url.strip_prefix("dusk-wiki:") {
+        let path = percent_decode_str(target).decode_utf8().ok()?;
+        return Some(Link::Wiki(title(&path)?.replace('\\', "/")));
+    }
     let stem = decode_path(strip_md(raw_path(url)?)?)?;
-    Some(title(&stem)?.to_owned())
+    Some(Link::Markdown(title(&stem)?.replace('\\', "/")))
 }
 
-pub(crate) fn links(source: &str) -> Vec<String> {
+pub(crate) fn links(source: &str) -> Vec<Link> {
     let mut result = Vec::new();
     if source.contains('[') {
         references(source, |reference| match reference {
-            Reference::Wiki { title, .. } => result.push(title.to_owned()),
-            Reference::Link(url) => result.extend(markdown_target(url)),
+            Reference::Wiki { title, .. } => result.push(Link::Wiki(title.replace('\\', "/"))),
+            Reference::Link(url) => result.extend(link_target(url)),
         });
     }
     result
@@ -266,7 +313,7 @@ impl DisplaySource {
         }
         write!(
             self.text,
-            "]({}.md)",
+            "](dusk-wiki:{})",
             utf8_percent_encode(title, NON_ALPHANUMERIC)
         )
         .unwrap();
@@ -304,7 +351,14 @@ mod tests {
 
 [ref]: pages/Read%20Later.MD
 [unused]: Other.md"#;
-        assert_eq!(links(source), ["Inbox", "My Notes", "Read Later"]);
+        assert_eq!(
+            links(source),
+            [
+                super::Link::Wiki("Inbox".into()),
+                super::Link::Markdown("./My Notes".into()),
+                super::Link::Markdown("pages/Read Later".into())
+            ]
+        );
     }
 
     #[test]
@@ -318,7 +372,7 @@ mod tests {
             }
         });
         let (rendered, offsets) = display.finish(source);
-        assert!(rendered.contains("[cat](%E7%8C%AB.md)"));
+        assert!(rendered.contains("[cat](dusk-wiki:%E7%8C%AB)"));
         assert!(rendered.ends_with("`[[code]]`"));
         let positions = super::task_offsets(&rendered, &offsets);
         assert_eq!(positions.len(), 3);
@@ -341,6 +395,6 @@ mod tests {
         display.push(source, 14..22, "Beta", "Beta");
         display.push(source, 0..9, "Alpha", "Alpha");
         let (rendered, _) = display.finish(source);
-        assert!(rendered.contains("[Beta](Beta.md)"));
+        assert!(rendered.contains("[Beta](dusk-wiki:Beta)"));
     }
 }

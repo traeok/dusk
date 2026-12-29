@@ -12,6 +12,7 @@ fn start(date: NaiveDate) -> NaiveDate {
 
 impl Controller {
     pub fn calendar(self, ws: &Workspace, month: NaiveDate, small: bool) -> View {
+        let ui = colors();
         let today = Local::now().date_naive();
         let month = month.with_day(1).unwrap();
         let first = start(month);
@@ -40,7 +41,7 @@ impl Controller {
                         .format(if small { "%b %Y" } else { "%B %Y" })
                         .to_string(),
                     if small { 23. } else { 32. },
-                    TEXT,
+                    ui.text,
                 )
                 .font_family(SERIF)
                 .font_weight(FontWeight::BOLD),
@@ -50,7 +51,7 @@ impl Controller {
                     label(
                         format!("{count} {}", if count == 1 { "entry" } else { "entries" }),
                         13.,
-                        MUTED,
+                        ui.muted,
                     )
                     .ml(px(6.)),
                 )
@@ -64,8 +65,8 @@ impl Controller {
                     self.go(Command::Month(today))
                 })
                 .px(px(12.))
-                .bg(rgb(SURFACE))
-                .child(label("Today", 13., SECONDARY)),
+                .bg(rgb(ui.surface))
+                .child(label("Today", 13., ui.secondary)),
             )
             .child(tool(Icon::Right, "Next month", move || {
                 self.go(Command::Month(next))
@@ -73,7 +74,7 @@ impl Controller {
         let weekdays = row().mb(px(10.)).children(
             ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
                 .into_iter()
-                .map(|d| label(d, 12., MUTED).flex_1().text_center()),
+                .map(|d| label(d, 12., ui.muted).flex_1().text_center()),
         );
         let grid = view().flex_1().gap(px(4.)).children((0..rows).map(|week| {
             view()
@@ -82,53 +83,54 @@ impl Controller {
                 .gap(px(4.))
                 .children((0..7).map(|col| {
                     let date = first + Duration::days(week * 7 + col);
-                    let note = project.find(&date.to_string()).map(|i| &project.notes[i]);
+                    let note = project.daily(date).map(|i| &project.notes[i]);
                     let current = date == today;
                     let outside = date.month() != month.month();
-                    let mut cell = button(date.format("%A, %B %-d").to_string(), move || {
-                        self.go(Command::Daily(date))
-                    })
-                    .test_id(&format!("day-{date}"))
-                    .flex_1()
-                    .h_full()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .flex_col()
-                    .justify_start()
-                    .pt(px(7.))
-                    .bg(rgb(if current {
-                        HIGHLIGHT
-                    } else if outside {
-                        PANEL
-                    } else {
-                        SURFACE
-                    }))
-                    .hover(|s| s.bg(rgb(0x3a384d)))
-                    .child(
-                        row()
-                            .w(px(27.))
-                            .h(px(27.))
-                            .justify_center()
-                            .rounded_full()
-                            .when(current, |s| s.bg(rgb(ACCENT)))
-                            .child(label(
-                                date.day().to_string(),
-                                13.,
-                                if current {
-                                    PANEL
-                                } else if outside {
-                                    QUIET
-                                } else {
-                                    TEXT
-                                },
-                            )),
-                    );
+                    let mut cell =
+                        button(ws.library.preferences.date_format.format(date), move || {
+                            self.go(Command::Daily(date))
+                        })
+                        .test_id(&format!("day-{date}"))
+                        .flex_1()
+                        .h_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .flex_col()
+                        .justify_start()
+                        .pt(px(7.))
+                        .bg(rgb(if current {
+                            ui.highlight
+                        } else if outside {
+                            ui.panel
+                        } else {
+                            ui.surface
+                        }))
+                        .hover(|s| s.bg(rgb(ui.highlight)))
+                        .child(
+                            row()
+                                .w(px(27.))
+                                .h(px(27.))
+                                .justify_center()
+                                .rounded_full()
+                                .when(current, |s| s.bg(rgb(ui.accent)))
+                                .child(label(
+                                    date.day().to_string(),
+                                    13.,
+                                    if current {
+                                        ui.panel
+                                    } else if outside {
+                                        ui.quiet
+                                    } else {
+                                        ui.text
+                                    },
+                                )),
+                        );
                     if let Some(n) = note {
-                        cell =
-                            cell.child(view().w(px(5.)).h(px(5.)).rounded_full().bg(rgb(ACCENT)));
+                        cell = cell
+                            .child(view().w(px(5.)).h(px(5.)).rounded_full().bg(rgb(ui.accent)));
                         if !small {
                             cell = cell.child(
-                                label(n.preview.clone(), 12., SECONDARY)
+                                label(n.preview.clone(), 12., ui.secondary)
                                     .number_of_lines(2)
                                     .px(px(6.)),
                             );

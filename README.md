@@ -10,6 +10,7 @@
 <p align="center">
   <a href="#getting-started">Get started</a> ·
   <a href="#your-notes-on-disk">Storage</a> ·
+  <a href="#settings">Settings</a> ·
   <a href="#keyboard-shortcuts">Shortcuts</a>
 </p>
 
@@ -53,17 +54,19 @@ Dusk/
 ├── .dusk.json
 ├── Field notes/
 │   ├── 2026-12-28.md
-│   ├── Contact sheets.md
+│   ├── Photography/
+│   │   ├── Contact sheets.md
+│   │   └── The last ferry.md
 │   ├── North pier.md
-│   ├── The last ferry.md
 │   └── Tide tables.md
 └── Travel/
     └── West pier timetable.md
 ```
 
 **Bring an existing library.** Set `DUSK_HOME` to the folder that contains
-your project folders. Dusk reads the Markdown files directly inside each
-project. The hidden `.dusk.json` file remembers your last project and open notes.
+your project folders. Dusk reads Markdown throughout each project, skipping
+hidden files, hidden folders and symbolic links. The hidden `.dusk.json`
+file remembers your preferences, collapsed folders and open notes.
 
 ```sh
 # macOS or Linux
@@ -76,14 +79,43 @@ $env:DUSK_HOME = "$HOME\Notes"
 cargo run --locked
 ```
 
+**Organize notes.** Use the folder-plus button beside **Notes** to create
+a folder. Each folder has its own buttons for adding subfolders and notes.
+Click a folder to collapse or expand it. To move an open note, use **Move note**
+in the toolbar and choose a folder or **Project root**. This moves the Markdown
+file. Check any relative links or images after a move, since Dusk leaves the
+Markdown unchanged.
+
 **Edit with other tools.** Dusk saves atomically after a pause in typing, on
 navigation, and when the window loses focus or closes. Reload to pick up
 external changes. If the file changed on disk while you were writing, choose
 **Save a copy** to keep your draft alongside the external version.
 
-**Link within a project.** Use `[[North pier]]`, give the link a different
-label with `[[North pier|the pier]]`, or write a standard Markdown link such
-as `[the pier](North%20pier.md)`.
+**Link within a project.** A wiki link like `[[North pier|the pier]]` looks
+in the note’s own folder first, then the project root, then for a unique
+match elsewhere. Use a project-relative path such as
+`[[Photography/The last ferry]]` to distinguish notes with the same title.
+Markdown links and images are relative to the current note. From
+`Photography/The last ferry.md`, write `[the pier](../North%20pier.md)`.
+
+## Settings
+
+Open the gear beside **Reload** at the bottom of the sidebar. Changes apply
+immediately and are saved for this library.
+
+- **Sidebar view** controls the height of note rows. Compact hides previews,
+  Default shows a short preview and Roomy keeps the original spacing.
+- **Theme** offers Dusk, Aurora, Ember and a light theme called Linen.
+- **Date format** controls displayed dates and new daily filenames. The default
+  is `YYYY-MM-DD`. Today and Calendar still find existing entries in any
+  supported format, including entries moved to a subfolder.
+- **Summaries** on desktop can use [Oh My Pi](https://github.com/can1357/oh-my-pi)
+  (`omp`, the default), [Claude Code](https://code.claude.com/docs/en/cli-reference)
+  (`claude`) or [Codex CLI](https://developers.openai.com/codex/cli/) (`codex`).
+  Install and sign in to the CLI you want, then make sure it’s on your `PATH`.
+  Choose **Model** to load and search the CLI’s available models. Use the
+  refresh button to check again or choose **CLI default** to follow the CLI’s
+  configuration. Dusk remembers your model choice separately for each CLI.
 
 ### What goes online?
 
@@ -92,10 +124,9 @@ make network requests.
 
 - **Remote images.** Opening a note with an HTTP or HTTPS image requests it
   from its host. For offline images, use relative paths inside the project.
-- **Optional summaries.** Install [Oh My Pi](https://github.com/can1357/oh-my-pi)
-  and put `omp` on your `PATH`. When you choose **Summary**, Dusk passes the
-  current note’s title and text to `omp`. Your configured model may process
-  them remotely.
+- **Optional summaries.** Loading the model list may contact your provider.
+  Dusk sends the current note’s title and text to the selected CLI only when
+  you choose **Summary** or retry a summary. Your model may process them remotely.
 
 ## Keyboard shortcuts
 
@@ -111,6 +142,7 @@ on all desktops.
 | `Ctrl E` | Switch between Read and Edit |
 | `Ctrl L` | Insert a wiki link while editing |
 | `Ctrl B` | Show or hide the sidebar |
+| `Ctrl ,` | Open Settings |
 | `Ctrl S` | Save immediately |
 | `Ctrl R` | Reload projects from disk |
 | `Alt ←` / `Alt →` | Go back or forward |

@@ -11,7 +11,9 @@ mod graph;
 mod images;
 mod layout;
 mod palette;
+mod preferences;
 mod reader;
+mod settings;
 mod store;
 mod style;
 mod summary;
@@ -48,9 +50,14 @@ fn shell(content: impl Fn() -> View + Clone + 'static) -> AnyElement {
 fn notebook() -> View {
     match app::Controller::open() {
         Ok(controller) => controller.workspace(),
-        Err(e) => view().flex_1().bg(rgb(style::PAPER)).p(px(36.)).child(
-            text(format!("Could not open your notebook\n{e:#}")).text_color(rgb(style::TEXT)),
-        ),
+        Err(e) => view()
+            .flex_1()
+            .bg(rgb(style::colors().paper))
+            .p(px(36.))
+            .child(
+                text(format!("Could not open your notebook\n{e:#}"))
+                    .text_color(rgb(style::colors().text)),
+            ),
     }
 }
 

@@ -1,7 +1,9 @@
 use crate::{
     app::{Command, Controller, Page, Summary, Workspace},
     palette::Mode,
+    preferences::Density,
     reader,
+    store::split,
     style::{Icon as I, *},
 };
 use chrono::{DateTime, Local};
@@ -12,6 +14,15 @@ use nsh_core::{
 
 impl Controller {
     pub fn workspace(self) -> View {
+        view().flex_1().child(dynamic(move || {
+            let theme = self.theme.get();
+            provide_context(theme.colors());
+            self.workspace_body()
+        }))
+    }
+
+    fn workspace_body(self) -> View {
+        let ui = colors();
         let pinned = computed(move || !self.narrow.get() && self.sidebar.get());
         let compact = computed(|| window().width.0 < 640.);
         let body = view()
@@ -45,12 +56,13 @@ impl Controller {
         view()
             .test_id("workspace")
             .flex_1()
-            .bg(rgb(PAPER))
-            .text_color(rgb(TEXT))
+            .bg(rgb(ui.paper))
+            .text_color(rgb(ui.text))
             .pt_safe_area()
             .pb(|| keyboard_height().max(safe_area().bottom))
             .child(dynamic(move || {
                 self.revision.get();
+                self.preferences_revision.get();
                 self.data
                     .with(|ws| self.toolbar(ws, pinned.get(), compact.get()))
             }))
@@ -76,6 +88,14 @@ impl Controller {
     }
 
     fn toolbar(self, ws: &Workspace, pinned: bool, compact: bool) -> impl IntoElement + use<> {
+        let ui = colors();
+        let available = window().width.0
+            - if pinned {
+                SIDE
+            } else {
+                desktop::title_bar().left.0
+            };
+        let compact = compact || available < 640.;
         let toggle = tool(
             if self.narrow.get() {
                 I::Menu
@@ -99,20 +119,25 @@ impl Controller {
             controls = if enabled {
                 controls.child(tool(i, hint, move || self.go(cmd.clone())).w(px(29.)))
             } else {
-                controls.child(row().w(px(29.)).justify_center().child(i.draw(17., QUIET)))
+                controls.child(
+                    row()
+                        .w(px(29.))
+                        .justify_center()
+                        .child(i.draw(17., ui.quiet)),
+                )
             };
         }
         let left = if pinned {
             row()
-                .bg(rgb(PANEL))
+                .bg(rgb(ui.panel))
                 .h_full()
                 .w(px((SIDE - desktop::title_bar().left.0).max(136.)))
                 .px(px(14.))
                 .gap(px(9.))
                 .border_r_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(ui.line))
                 .child(mark(27.))
-                .child(label("Dusk", 17., TEXT).font_weight(FontWeight::SEMIBOLD))
+                .child(label("Dusk", 17., ui.text).font_weight(FontWeight::SEMIBOLD))
                 .child(spacer())
                 .child(toggle)
         } else {
@@ -133,17 +158,27 @@ impl Controller {
                     })
                     .max_w(px(136.))
                     .px(px(6.))
-                    .child(I::Folder.draw(15., MUTED))
+                    .child(I::Folder.draw(15., ui.muted))
                     .child(
-                        label(ws.library.project().name.clone(), 13., MUTED)
+                        label(ws.library.project().name.clone(), 13., ui.muted)
                             .flex_shrink_1()
                             .truncate(),
                     ),
                 )
-                .child(I::Right.draw(12., QUIET));
+                .child(I::Right.draw(12., ui.quiet));
+        }
+        let (folder, title) = split(ws.page_name());
+        if available > 760. && !folder.is_empty() {
+            right = right
+                .child(
+                    label(folder.replace('/', "  ›  "), 13., ui.muted)
+                        .max_w(px((available - 660.).min(200.)))
+                        .truncate(),
+                )
+                .child(I::Right.draw(12., ui.quiet));
         }
         right = right.child(
-            label(ws.page_name().to_owned(), 13.5, SECONDARY)
+            label(title.to_owned(), 13.5, ui.secondary)
                 .font_weight(FontWeight::MEDIUM)
                 .flex_1()
                 .truncate(),
@@ -154,13 +189,25 @@ impl Controller {
             }));
         }
         if ws.page == Page::Note && ws.library.note().is_some() {
-            if is_desktop() && !compact {
+            if !ws.library.project().folders.is_empty() {
                 right = right.child(
-                    button("Summarize with omp", move || self.go(Command::Summary))
-                        .px(px(10.))
-                        .mr(px(4.))
-                        .child(I::Spark.draw(16., ACCENT))
-                        .child(label("Summary", 13., SECONDARY)),
+                    tool(I::Move, "Move note", move || {
+                        self.go(Command::Palette(Mode::Move))
+                    })
+                    .test_id("move-note"),
+                );
+            }
+            if is_desktop() {
+                right = right.child(
+                    button(
+                        format!("Summarize with {}", ws.library.preferences.provider.name()),
+                        move || self.go(Command::Summary),
+                    )
+                    .test_id("summary")
+                    .px(px(if compact { 7. } else { 10. }))
+                    .mr(px(if compact { 0. } else { 4. }))
+                    .child(I::Spark.draw(16., ui.accent))
+                    .when(!compact, |s| s.child(label("Summary", 13., ui.secondary))),
                 );
             }
             if compact {
@@ -174,7 +221,7 @@ impl Controller {
                     .test_id(if edit { "Edit" } else { "Read" }),
                 );
             } else {
-                let mut switcher = row().rounded(px(9.)).p(px(3.)).bg(rgb(PANEL));
+                let mut switcher = row().rounded(px(9.)).p(px(3.)).bg(rgb(ui.panel));
                 for (edit, title, icon) in [(false, "Read", I::Book), (true, "Edit", I::Pen)] {
                     let active = edit == ws.editing;
                     switcher = switcher.child(
@@ -187,11 +234,11 @@ impl Controller {
                         .gap(px(6.))
                         .px(px(11.))
                         .when(active, |s| {
-                            s.bg(rgb(HIGHLIGHT)).hover(|s| s.bg(rgb(HIGHLIGHT)))
+                            s.bg(rgb(ui.highlight)).hover(|s| s.bg(rgb(ui.highlight)))
                         })
-                        .child(icon.draw(14., if active { ACCENT } else { MUTED }))
+                        .child(icon.draw(14., if active { ui.accent } else { ui.muted }))
                         .child(
-                            label(title, 13., if active { TEXT } else { MUTED })
+                            label(title, 13., if active { ui.text } else { ui.muted })
                                 .font_weight(FontWeight::MEDIUM),
                         ),
                     );
@@ -207,17 +254,18 @@ impl Controller {
                     plural(ws.library.project().edges().len(), "link")
                 ),
                 13.,
-                MUTED,
+                ui.muted,
             ));
         }
         nsh_base::title_bar()
             .h(px(52.))
-            .bg(rgb(if pinned { PANEL } else { PAPER }))
+            .bg(rgb(if pinned { ui.panel } else { ui.paper }))
             .child(left)
-            .child(right.h_full().bg(rgb(PAPER)))
+            .child(right.h_full().bg(rgb(ui.paper)))
     }
 
     fn sidebar_view(self, drawer: bool) -> View {
+        let ui = colors();
         let header = dynamic(move || {
             self.revision.get();
             let project = self.data.with(|ws| ws.library.project().name.clone());
@@ -234,14 +282,14 @@ impl Controller {
                     .justify_start()
                     .h(px(38.))
                     .px(px(10.))
-                    .child(I::Folder.draw(17., ACCENT))
+                    .child(I::Folder.draw(17., ui.accent))
                     .child(
-                        label(project, 15., TEXT)
+                        label(project, 15., ui.text)
                             .font_weight(FontWeight::SEMIBOLD)
                             .truncate()
                             .flex_shrink_1(),
                     )
-                    .child(I::Down.draw(14., MUTED)),
+                    .child(I::Down.draw(14., ui.muted)),
                 )
                 .child(tool(
                     if drawer { I::Close } else { I::Pen },
@@ -256,9 +304,9 @@ impl Controller {
                 ))
         });
         let mut side = view()
-            .bg(rgb(PANEL))
+            .bg(rgb(ui.panel))
             .border_r_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(ui.line))
             .w(px(SIDE))
             .h_full()
             .flex_shrink_0()
@@ -279,17 +327,21 @@ impl Controller {
                     .h(px(36.))
                     .px(px(12.))
                     .gap(px(10.))
-                    .bg(rgb(SURFACE))
-                    .child(I::Search.draw(16., MUTED))
-                    .child(label("Search notes", 13.5, MUTED).flex_1())
+                    .bg(rgb(ui.surface))
+                    .child(I::Search.draw(16., ui.muted))
+                    .child(label("Search notes", 13.5, ui.muted).flex_1())
                     .when(is_desktop(), |v| v.child(key(shortcut("K")))),
                 )
                 .child(dynamic(move || {
                     self.revision.get();
                     let today = Local::now().date_naive();
-                    let (page, day) = self
-                        .data
-                        .with(|ws| (ws.page, ws.library.note().and_then(|n| n.date)));
+                    let (page, day, format) = self.data.with(|ws| {
+                        (
+                            ws.page,
+                            ws.library.note().and_then(|n| n.date),
+                            ws.library.preferences.date_format,
+                        )
+                    });
                     let mut nav = view().mt(px(13.)).gap(px(2.));
                     if drawer {
                         nav = nav.child(
@@ -298,8 +350,8 @@ impl Controller {
                                 .h(px(44.))
                                 .px(px(11.))
                                 .gap(px(12.))
-                                .child(I::Pen.draw(17., ACCENT))
-                                .child(label("New note", 14., TEXT)),
+                                .child(I::Pen.draw(17., ui.accent))
+                                .child(label("New note", 14., ui.text)),
                         );
                     }
                     for (title, icon, cmd, selected) in [
@@ -324,23 +376,27 @@ impl Controller {
                                 .h(px(if drawer { 44. } else { 36. }))
                                 .px(px(11.))
                                 .gap(px(12.))
-                                .when(selected, |s| s.bg(rgb(HIGHLIGHT)))
+                                .when(selected, |s| s.bg(rgb(ui.highlight)))
                                 .child(icon.draw(
                                     17.,
                                     if selected {
-                                        ACCENT
+                                        ui.accent
                                     } else if title == "Today" {
-                                        WARM
+                                        ui.warm
                                     } else {
-                                        MUTED
+                                        ui.muted
                                     },
                                 ))
                                 .child(
-                                    label(title, 14., if selected { TEXT } else { SECONDARY })
-                                        .flex_1(),
+                                    label(
+                                        title,
+                                        14.,
+                                        if selected { ui.text } else { ui.secondary },
+                                    )
+                                    .flex_1(),
                                 )
                                 .when(title == "Today", |s| {
-                                    s.child(label(today.format("%b %-d").to_string(), 12., MUTED))
+                                    s.child(label(format.format(today), 12., ui.muted))
                                 }),
                         );
                     }
@@ -351,9 +407,15 @@ impl Controller {
                             .pr(px(2.))
                             .mb(px(6.))
                             .gap(px(8.))
-                            .child(label("Notes", 13., MUTED).font_weight(FontWeight::SEMIBOLD))
-                            .child(label(count.to_string(), 12., MUTED))
+                            .child(label("Notes", 13., ui.muted).font_weight(FontWeight::SEMIBOLD))
+                            .child(label(count.to_string(), 12., ui.muted))
                             .child(spacer())
+                            .child(
+                                tool(I::NewFolder, "New folder", move || {
+                                    self.go(Command::Palette(Mode::NewFolder(None)))
+                                })
+                                .test_id("new-folder"),
+                            )
                             .child(
                                 tool(
                                     I::Plus,
@@ -370,102 +432,200 @@ impl Controller {
             self.notes_revision.get();
             self.data.with(|ws| self.notes(ws))
         }))
-        .child(dynamic(move || {
-            self.revision.get();
-            let count = self.data.with(|ws| ws.library.project().notes.len());
-            (window().height.0 > 550. + count as f32 * 62.).then(hills)
-        }))
-        .when(is_desktop(), |v| {
-            v.child(
-                row()
-                    .px(px(14.))
-                    .h(px(54.))
-                    .child(
+        .child(
+            row()
+                .px(px(14.))
+                .h(px(54.))
+                .when(is_desktop(), |v| {
+                    v.child(
                         button("Open project folder", move || self.go(Command::Reveal))
                             .px(px(10.))
-                            .child(I::Folder.draw(16., MUTED))
-                            .child(label("Open folder", 13., MUTED)),
+                            .child(I::Folder.draw(16., ui.muted))
+                            .child(label("Open folder", 13., ui.muted)),
                     )
-                    .child(spacer())
-                    .child(tool(
+                })
+                .child(spacer())
+                .child(
+                    tool(
                         I::Refresh,
                         format!("Reload projects   {}", shortcut("R")),
                         move || self.go(Command::Reload),
-                    )),
-            )
-        })
+                    )
+                    .test_id("refresh"),
+                )
+                .child(
+                    tool(I::Settings, "Settings", move || {
+                        self.go(Command::Palette(Mode::Settings))
+                    })
+                    .test_id("settings"),
+                ),
+        )
     }
 
     fn notes(self, ws: &Workspace) -> impl IntoElement + use<> {
-        let p = ws.library.project();
+        let ui = colors();
+        let project = ws.library.project();
+        let density = ws.library.preferences.density;
         let current = ws.library.current;
-        let items = p.recent.iter().enumerate().map(|(index, &i)| {
-            let note = &p.notes[i];
-            let selected = ws.page == Page::Note && p.active == Some(i);
-            let preview = if note.preview.is_empty() {
-                "Empty note".into()
-            } else {
-                note.preview.clone()
+        let roomy = density == Density::Roomy;
+        let compact = density == Density::Compact;
+        let mut children = std::collections::HashMap::<_, Vec<_>>::new();
+        enum Item {
+            Folder(usize),
+            Note(usize),
+        }
+        for (i, path) in project.folders.iter().enumerate() {
+            children
+                .entry(split(path).0)
+                .or_default()
+                .push(Item::Folder(i));
+        }
+        for &i in &project.recent {
+            children
+                .entry(project.notes[i].folder())
+                .or_default()
+                .push(Item::Note(i));
+        }
+        let mut stack = vec![children.remove("").unwrap_or_default().into_iter()];
+        let mut list = view().px(px(14.)).gap(px(if roomy { 3. } else { 2. }));
+        let mut height = 0.;
+        while let Some(items) = stack.last_mut() {
+            let Some(item) = items.next() else {
+                stack.pop();
+                continue;
             };
+            let indent = (stack.len() - 1).min(5) as f32 * 16.;
+            let i = match item {
+                Item::Folder(i) => {
+                    let path = &project.folders[i];
+                    let open = !project.collapsed.contains(path);
+                    if open && let Some(nested) = children.remove(path.as_str()) {
+                        stack.push(nested.into_iter());
+                    }
+                    let toggle = Command::ToggleFolder(path.clone());
+                    let arrow = if open { I::Down } else { I::Right };
+                    list = list.child(
+                        row()
+                            .pl(px(indent))
+                            .gap(px(1.))
+                            .child(
+                                button(path.clone(), move || self.go(toggle.clone()))
+                                    .test_id(&format!("folder-{i}"))
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .px(px(5.))
+                                    .gap(px(5.))
+                                    .justify_start()
+                                    .child(arrow.draw(13., ui.muted))
+                                    .child(I::Folder.draw(16., ui.accent))
+                                    .child(
+                                        label(split(path).1.to_owned(), 13.5, ui.secondary)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .flex_1()
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                tool(I::NewFolder, format!("New folder in {path}"), move || {
+                                    self.go(Command::Palette(Mode::NewFolder(Some(i))))
+                                })
+                                .test_id(&format!("new-folder-{i}"))
+                                .w(px(28.)),
+                            )
+                            .child(
+                                tool(I::Plus, format!("New note in {path}"), move || {
+                                    self.go(Command::Palette(Mode::NewIn(i)))
+                                })
+                                .test_id(&format!("new-note-{i}"))
+                                .w(px(28.)),
+                            ),
+                    );
+                    height += 37.;
+                    continue;
+                }
+                Item::Note(i) => i,
+            };
+            let note = &project.notes[i];
+            let selected = ws.page == Page::Note && project.active == Some(i);
             let icon = if note.date.is_some() {
                 I::Calendar
             } else {
                 I::Note
             };
-            let item = button(note.title.clone(), move || {
+            let mut content = view()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(if roomy { 4. } else { 1. }))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(
+                            label(
+                                note.title().to_owned(),
+                                if compact { 13. } else { 14. },
+                                if selected { ui.text } else { ui.secondary },
+                            )
+                            .line_height(px(19.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .flex_1(),
+                        )
+                        .child(label(
+                            relative_time(note.modified, ws.library.preferences.date_format),
+                            11.,
+                            if selected { ui.accent } else { ui.muted },
+                        )),
+                );
+            if !compact {
+                let preview = if note.preview.is_empty() {
+                    "Empty note".into()
+                } else {
+                    note.preview.clone()
+                };
+                content = content.child(
+                    label(
+                        preview,
+                        12.5,
+                        if selected { ui.secondary } else { ui.muted },
+                    )
+                    .line_height(px(17.))
+                    .truncate(),
+                );
+            }
+            let item = button(note.key.clone(), move || {
                 self.go(Command::Open {
                     project: current,
                     note: i,
                     edit: false,
                 })
             })
-            .test_id(&format!("note-{index}"))
-            .h(px(62.))
+            .test_id(&format!("note-{i}"))
+            .h(px(density.height()))
             .items_start()
-            .gap(px(10.))
+            .gap(px(if roomy { 10. } else { 8. }))
             .rounded(px(9.))
-            .px(px(12.))
-            .py(px(10.))
+            .pl(px(if project.folders.is_empty() {
+                12.
+            } else {
+                23. + indent
+            }))
+            .pr(px(12.))
+            .py(px(match density {
+                Density::Compact => 7.,
+                Density::Default => 6.,
+                Density::Roomy => 10.,
+            }))
             .when(selected, |s| {
-                s.bg(rgb(HIGHLIGHT)).hover(|s| s.bg(rgb(HIGHLIGHT)))
+                s.bg(rgb(ui.highlight)).hover(|s| s.bg(rgb(ui.highlight)))
             })
             .child(
                 view()
                     .pt(px(2.))
-                    .child(icon.draw(16., if selected { ACCENT } else { MUTED })),
+                    .child(icon.draw(16., if selected { ui.accent } else { ui.muted })),
             )
-            .child(
-                view()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .gap(px(4.))
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .child(
-                                label(
-                                    note.title.clone(),
-                                    14.,
-                                    if selected { TEXT } else { SECONDARY },
-                                )
-                                .line_height(px(19.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .truncate()
-                                .flex_1(),
-                            )
-                            .child(label(
-                                relative_time(note.modified),
-                                11.,
-                                if selected { ACCENT } else { MUTED },
-                            )),
-                    )
-                    .child(
-                        label(preview, 12.5, if selected { SECONDARY } else { MUTED })
-                            .line_height(px(17.))
-                            .truncate(),
-                    ),
-            );
-            if selected {
+            .child(content);
+            height += density.height() + if roomy { 3. } else { 2. };
+            list = list.child(if selected {
                 let active = element_ref();
                 spawn(async move {
                     next_frame().await;
@@ -474,20 +634,22 @@ impl Controller {
                 item.element_ref(&active)
             } else {
                 item
-            }
-        });
-        scroll().flex_1().min_h(px(0.)).child(
-            view()
-                .px(px(14.))
-                .gap(px(3.))
-                .children(items)
-                .when(p.notes.is_empty(), |s| {
-                    s.child(label("No notes yet", 13., MUTED).p(px(12.)))
-                }),
-        )
+            });
+        }
+        if project.notes.is_empty() && project.folders.is_empty() {
+            list = list.child(label("No notes yet", 13., ui.muted).p(px(12.)));
+        }
+        view()
+            .flex_1()
+            .min_h(px(0.))
+            .child(scroll().flex_1().min_h(px(0.)).child(list))
+            .when(window().height.0 > 550. + height, |v| {
+                v.child(hills(ws.library.preferences.theme))
+            })
     }
 
     fn note(self, ws: &Workspace, small: bool) -> AnyElement {
+        let ui = colors();
         let Some(note) = ws.library.note() else {
             return view()
                 .flex_1()
@@ -495,7 +657,7 @@ impl Controller {
                 .justify_center()
                 .gap(px(18.))
                 .child(mark(52.))
-                .child(label("A fresh notebook", 30., TEXT).font_family(SERIF))
+                .child(label("A fresh notebook", 30., ui.text).font_family(SERIF))
                 .child(
                     row()
                         .gap(px(12.))
@@ -505,71 +667,71 @@ impl Controller {
                         .child(
                             button("Open today", move || self.go(Command::Today))
                                 .px(px(12.))
-                                .child(I::Today.draw(17., WARM))
-                                .child(label("Today", 14., SECONDARY)),
+                                .child(I::Today.draw(17., ui.warm))
+                                .child(label("Today", 14., ui.secondary)),
                         ),
                 )
                 .into_element();
         };
-        let date = note
-            .date
-            .map(|d| d.format("%A, %B %-d, %Y").to_string())
-            .unwrap_or_else(|| {
-                DateTime::<Local>::from(note.modified)
-                    .format("%B %-d, %Y")
-                    .to_string()
-            });
+        let date = ws.library.preferences.date_format.format(
+            note.date
+                .unwrap_or_else(|| DateTime::<Local>::from(note.modified).date_naive()),
+        );
         let editing = ws.editing;
         let backlinks = ws.backlinks.len();
         let header = view()
             .gap(px(12.))
             .mb(px(if small { 22. } else { 30. }))
             .child(
-                label(note.title.clone(), if small { 32. } else { 40. }, TEXT)
-                    .font_family(SERIF)
-                    .font_weight(FontWeight::BOLD)
-                    .line_height(px(if small { 39. } else { 49. }))
-                    .when(editing, |s| s.number_of_lines(2)),
+                label(
+                    note.title().to_owned(),
+                    if small { 32. } else { 40. },
+                    ui.text,
+                )
+                .font_family(SERIF)
+                .font_weight(FontWeight::BOLD)
+                .line_height(px(if small { 39. } else { 49. }))
+                .when(editing, |s| s.number_of_lines(2)),
             )
             .child(
                 row()
                     .gap(px(9.))
                     .flex_wrap()
-                    .child(I::Calendar.draw(14., MUTED))
-                    .child(label(date, 12.5, MUTED))
-                    .child(label("·", 14., QUIET))
+                    .child(I::Calendar.draw(14., ui.muted))
+                    .child(label(date, 12.5, ui.muted))
+                    .child(label("·", 14., ui.quiet))
                     .child(dynamic(move || {
                         let (words, dirty) = self.stats.get();
                         let mut info =
                             row()
                                 .gap(px(9.))
-                                .child(label(plural(words, "word"), 12.5, MUTED));
+                                .child(label(plural(words, "word"), 12.5, ui.muted));
                         if editing {
                             info = info
-                                .child(label("·", 14., QUIET))
+                                .child(label("·", 14., ui.quiet))
                                 .child(if dirty {
-                                    I::Clock.draw(13., WARM).into_element()
+                                    I::Clock.draw(13., ui.warm).into_element()
                                 } else {
-                                    I::Check.draw(14., GREEN).into_element()
+                                    I::Check.draw(14., ui.green).into_element()
                                 })
                                 .child(label(
                                     if dirty { "Unsaved" } else { "Saved" },
                                     12.5,
-                                    if dirty { WARM } else { MUTED },
+                                    if dirty { ui.warm } else { ui.muted },
                                 ));
                         } else if words > 0 && !small {
-                            info = info.child(label("·", 14., QUIET)).child(label(
+                            info = info.child(label("·", 14., ui.quiet)).child(label(
                                 format!("{} min read", words.div_ceil(200)),
                                 12.5,
-                                MUTED,
+                                ui.muted,
                             ));
                         }
                         info
                     }))
                     .when(!editing && backlinks > 0 && !small, |s| {
-                        s.child(label("·", 14., QUIET))
-                            .child(I::Link.draw(13., MUTED))
-                            .child(label(plural(backlinks, "backlink"), 12.5, MUTED))
+                        s.child(label("·", 14., ui.quiet))
+                            .child(I::Link.draw(13., ui.muted))
+                            .child(label(plural(backlinks, "backlink"), 12.5, ui.muted))
                     }),
             )
             .child(rule().mt(px(10.)));
@@ -601,14 +763,14 @@ impl Controller {
                                 .label("Markdown editor")
                                 .element_ref(&self.editor)
                                 .multiline(true)
-                                .auto_focus(true)
+                                .auto_focus(self.palette.get_untracked().is_none())
                                 .flex_1()
                                 .min_h(px(0.))
                                 .default_value(ws.draft.clone())
                                 .placeholder("Start writing…")
-                                .placeholder_color(rgb(MUTED))
-                                .selection_color(rgb(ACCENT))
-                                .text_color(rgb(PROSE))
+                                .placeholder_color(rgb(ui.muted))
+                                .selection_color(rgb(ui.accent))
+                                .text_color(rgb(ui.prose))
                                 .text_size(px(16.))
                                 .line_height(px(27.))
                                 .p(px(0.))
@@ -630,12 +792,12 @@ impl Controller {
             article = article.child(
                 row().child(
                     button("Start writing", move || self.go(Command::Edit(true)))
-                        .child(I::Pen.draw(16., ACCENT))
-                        .child(label("Start writing", 16., MUTED)),
+                        .child(I::Pen.draw(16., ui.accent))
+                        .child(label("Start writing", 16., ui.muted)),
                 ),
             );
         } else {
-            article = article.child(reader::body(&note.body, &project.dir, self));
+            article = article.child(reader::body(&note.body, &project.dir, note.folder(), self));
         }
         if backlinks > 0 {
             let current = ws.library.current;
@@ -645,12 +807,14 @@ impl Controller {
                     row()
                         .gap(px(8.))
                         .mb(px(10.))
-                        .child(I::Backlink.draw(16., MUTED))
-                        .child(label("Linked from", 13., MUTED).font_weight(FontWeight::SEMIBOLD)),
+                        .child(I::Backlink.draw(16., ui.muted))
+                        .child(
+                            label("Linked from", 13., ui.muted).font_weight(FontWeight::SEMIBOLD),
+                        ),
                 )
                 .children(ws.backlinks.iter().map(|&i| {
                     let n = &project.notes[i];
-                    button(n.title.clone(), move || {
+                    button(n.key.clone(), move || {
                         self.go(Command::Open {
                             project: current,
                             note: i,
@@ -659,27 +823,28 @@ impl Controller {
                     })
                     .justify_start()
                     .gap(px(10.))
-                    .child(I::Note.draw(15., MUTED))
+                    .child(I::Note.draw(15., ui.muted))
                     .child(
-                        label(n.title.clone(), 14., SECONDARY)
+                        label(n.key.clone(), 14., ui.secondary)
                             .truncate()
                             .max_w(relative(0.6)),
                     )
-                    .child(label(n.preview.clone(), 13., MUTED).flex_1().truncate())
-                    .child(I::Arrow.draw(14., MUTED))
+                    .child(label(n.preview.clone(), 13., ui.muted).flex_1().truncate())
+                    .child(I::Arrow.draw(14., ui.muted))
                 }));
         }
         scroll()
             .test_id("reader")
-            .key(format!("reader-{}-{}", ws.library.current, note.title))
+            .key(format!("reader-{}-{}", ws.library.current, note.key))
             .flex_1()
             .child(view().px(px(pad)).items_center().pb(px(60.)).child(article))
             .into_element()
     }
 
     fn format_bar(self, small: bool, selection: Stored<Selection>) -> View {
+        let ui = colors();
         let button_width = px(if small { 42. } else { 36. });
-        let mut tools = row().h(px(60.)).border_t_1().border_color(rgb(LINE));
+        let mut tools = row().h(px(60.)).border_t_1().border_color(rgb(ui.line));
         for (icon, title, marker) in [
             (I::Bold, "Bold", "**"),
             (I::Italic, "Italic", "_"),
@@ -708,7 +873,7 @@ impl Controller {
             );
         }
         tools
-            .child(view().w(px(1.)).h(px(16.)).mx(px(5.)).bg(rgb(LINE)))
+            .child(view().w(px(1.)).h(px(16.)).mx(px(5.)).bg(rgb(ui.line)))
             .child(
                 tool(
                     I::Link,
@@ -721,34 +886,35 @@ impl Controller {
             )
             .child(spacer())
             .when(!small, |s| {
-                s.child(label("Markdown", 12., MUTED))
+                s.child(label("Markdown", 12., ui.muted))
                     .child(view().w(px(16.)))
             })
             .child(
                 button("Preview   Esc", move || self.go(Command::Edit(false)))
                     .px(px(8.))
-                    .child(I::Book.draw(15., MUTED))
-                    .child(label("Preview", 13., SECONDARY)),
+                    .child(I::Book.draw(15., ui.muted))
+                    .child(label("Preview", 13., ui.secondary)),
             )
     }
 
     fn summary_view(self, summary: &Summary) -> View {
+        let ui = colors();
         let (value, ink) = match summary {
-            Summary::Ready(s) => (s.as_str(), PROSE),
-            Summary::Error(e) => (e.as_str(), WARM),
-            Summary::Pending => ("Summarizing…", MUTED),
+            Summary::Ready(s) => (s.as_str(), ui.prose),
+            Summary::Error(e) => (e.as_str(), ui.warm),
+            Summary::Pending => ("Summarizing…", ui.muted),
         };
         view()
             .p(px(16.))
             .rounded(px(12.))
-            .bg(rgb(SURFACE))
+            .bg(rgb(ui.surface))
             .mb(px(24.))
             .gap(px(6.))
             .child(
                 row()
                     .gap(px(8.))
-                    .child(I::Spark.draw(16., ACCENT))
-                    .child(label("Summary", 14., TEXT).font_weight(FontWeight::SEMIBOLD))
+                    .child(I::Spark.draw(16., ui.accent))
+                    .child(label("Summary", 14., ui.text).font_weight(FontWeight::SEMIBOLD))
                     .child(spacer())
                     .when(matches!(summary, Summary::Ready(_)), |v| {
                         v.child(tool(
@@ -769,17 +935,18 @@ impl Controller {
             .child(label(value.to_owned(), 15., ink).line_height(px(23.)))
     }
     fn warning(self, message: String) -> View {
+        let ui = colors();
         row()
             .px(px(14.))
             .py(px(8.))
-            .bg(rgb(SURFACE))
+            .bg(rgb(ui.surface))
             .gap(px(10.))
-            .child(label(message, 13., WARM).flex_1())
+            .child(label(message, 13., ui.warm).flex_1())
             .when(self.stats.get().1, |v| {
                 v.child(
                     button("Save a copy", move || self.go(Command::Recover))
                         .test_id("recover")
-                        .child(label("Save a copy", 13., TEXT)),
+                        .child(label("Save a copy", 13., ui.text)),
                 )
             })
             .child(tool(I::Close, "Dismiss", move || self.go(Command::Dismiss)))

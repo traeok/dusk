@@ -1,4 +1,10 @@
-use crate::{palette::Mode, store::Library, summary};
+use crate::{
+    palette::Mode,
+    preferences::{Preferences, Theme},
+    reader::Link,
+    store::Library,
+    summary,
+};
 use anyhow::{Context as _, Result, ensure};
 use chrono::{Local, NaiveDate};
 use nsh_core::{
@@ -34,6 +40,10 @@ pub(crate) enum Command {
     Switch(usize),
     AddProject(String),
     Create(String),
+    Follow(Link),
+    AddFolder(String, String),
+    ToggleFolder(String),
+    Move(String),
     Daily(NaiveDate),
     Today,
     Calendar,
@@ -42,6 +52,7 @@ pub(crate) enum Command {
     Edit(bool),
     Insert(String),
     Toggle(usize),
+    Model(Option<String>),
     Summary,
     RetrySummary,
     CloseSummary,
@@ -109,7 +120,7 @@ impl Workspace {
         match self.page {
             Page::Calendar(_) => "Calendar",
             Page::Graph => "Graph",
-            Page::Note => self.library.note().map_or("Notes", |n| &n.title),
+            Page::Note => self.library.note().map_or("Notes", |n| &n.key),
         }
     }
 
@@ -128,7 +139,7 @@ impl Workspace {
                     && other
                         .links
                         .iter()
-                        .any(|link| project.find(link) == project.active)
+                        .any(|link| project.resolve(i, link) == project.active)
                 {
                     self.backlinks.push(i);
                 }
@@ -148,7 +159,7 @@ impl Workspace {
         let note = self.library.note().context("No open note to recover")?;
         let name = format!(
             "{} (copy {})",
-            note.title,
+            note.key,
             Local::now().format("%Y%m%d-%H%M%S")
         );
         let index = self.library.project_mut().create(&name, &self.draft)?;
@@ -212,8 +223,26 @@ impl Workspace {
                 to.note = Some(self.library.project_mut().open_or_create(&title)?);
                 to.page = Page::Note;
             }
+            Follow(link) => {
+                let p = self.library.project();
+                let key = p.target(p.active.context("No open note")?, &link)?;
+                return self.navigate(Create(key));
+            }
+            Move(folder) => {
+                self.library.project_mut().move_active(&folder)?;
+                self.load(self.editing);
+                return Ok(());
+            }
             Today => return self.navigate(Daily(Local::now().date_naive())),
-            Daily(date) => return self.navigate(Create(date.to_string())),
+            Daily(date) => {
+                if let Some(i) = self.library.project().daily(date) {
+                    to.note = Some(i);
+                    to.page = Page::Note;
+                } else {
+                    return self
+                        .navigate(Create(self.library.preferences.date_format.format(date)));
+                }
+            }
             Calendar => {
                 let date = self
                     .library
@@ -267,6 +296,12 @@ impl Workspace {
         }
         self.library.current = to.project;
         self.library.project_mut().active = to.note;
+        if to.page == Page::Note
+            && let Some(note) = self.library.note()
+        {
+            let folder = note.folder().to_owned();
+            self.library.project_mut().expand(&folder);
+        }
         self.page = to.page;
         self.load(edit);
         Ok(())
@@ -281,8 +316,10 @@ pub(crate) struct Controller {
     pub editor: ElementRef,
     pub revision: Signal<u64>,
     pub notes_revision: Signal<u64>,
+    pub preferences_revision: Signal<u64>,
     pub stats: Signal<(usize, bool)>,
     pub sidebar: Signal<bool>,
+    pub theme: Signal<Theme>,
     pub narrow: Memo<bool>,
     pub drawer: Signal<bool>,
     pub palette: Signal<Option<Mode>>,
@@ -319,10 +356,12 @@ impl Controller {
         let ws = Workspace::new(library);
         let words = ws.library.note().map_or(0, |n| n.words);
         Self {
+            theme: signal(ws.library.preferences.theme),
             data: stored(ws),
             editor: element_ref(),
             revision: signal(0),
             notes_revision: signal(0),
+            preferences_revision: signal(0),
             stats: signal((words, false)),
             sidebar: signal(true),
             narrow: computed(|| window().width.0 < 810.),
@@ -340,6 +379,14 @@ impl Controller {
     }
 
     fn bind(self) {
+        effect(move || {
+            use nsh_core::platform::Appearance;
+            set_color_scheme(if self.theme.get() == Theme::Linen {
+                Appearance::Light
+            } else {
+                Appearance::Dark
+            });
+        });
         on_back_press(move || {
             if self.escape() {
                 return true;
@@ -410,6 +457,7 @@ impl Controller {
         });
         for (key, command) in [
             ("mod+k", Command::Palette(Mode::Search)),
+            ("mod+,", Command::Palette(Mode::Settings)),
             ("mod+n", Command::Palette(Mode::New)),
             ("mod+d", Command::Today),
             ("mod+s", Command::Save),
@@ -448,7 +496,9 @@ impl Controller {
     }
 
     fn escape(self) -> bool {
-        if self.in_palette() || self.error.get_untracked().is_some() {
+        if self.palette.get_untracked() == Some(Mode::Models) && self.popup.get().is_none() {
+            self.go(Command::Palette(Mode::Settings));
+        } else if self.in_palette() || self.error.get_untracked().is_some() {
             self.go(Command::Dismiss);
         } else if self.drawer.get_untracked() {
             self.drawer.set(false);
@@ -545,9 +595,19 @@ impl Controller {
     }
 
     fn summarize(self) -> Result<()> {
-        let (title, body) = self
+        let (title, body, provider, model) = self
             .data
-            .with(|ws| ws.library.note().map(|n| (n.title.clone(), n.body.clone())))
+            .with(|ws| {
+                let prefs = &ws.library.preferences;
+                ws.library.note().map(|n| {
+                    (
+                        n.title().to_owned(),
+                        n.body.clone(),
+                        prefs.provider,
+                        prefs.models.get(&prefs.provider).cloned(),
+                    )
+                })
+            })
             .context("No open note")?;
         ensure!(
             !body.trim().is_empty(),
@@ -560,7 +620,7 @@ impl Controller {
         self.summary.set(Some(Summary::Pending));
         let task = self.owner.run(|| {
             spawn(async move {
-                let result = smol::unblock(move || summary::summarize(&title, &body)).await;
+                let result = summary::summarize(provider, model.as_deref(), &title, &body).await;
                 self.summary.set(Some(match result {
                     Ok(value) => Summary::Ready(value),
                     Err(e) => Summary::Error(format!("{e:#}")),
@@ -569,6 +629,39 @@ impl Controller {
         });
         self.summarizing.replace(Some(task));
         Ok(())
+    }
+
+    pub fn configure(self, update: impl FnOnce(&mut Preferences)) -> bool {
+        let result = self.data.with(|ws| {
+            let previous = ws.library.preferences.clone();
+            update(&mut ws.library.preferences);
+            if let Err(e) = ws.library.remember() {
+                ws.library.preferences = previous;
+                return Err(e);
+            }
+            Ok((previous, ws.library.preferences.clone()))
+        });
+        match result {
+            Ok((previous, prefs)) => {
+                self.error.set(None);
+                self.theme.set(prefs.theme);
+                self.preferences_revision.update(|r| *r += 1);
+                if previous.date_format != prefs.date_format {
+                    self.revision.update(|r| *r += 1);
+                } else if previous.density != prefs.density {
+                    self.notes_revision.update(|r| *r += 1);
+                }
+                if previous.provider != prefs.provider || previous.models != prefs.models {
+                    self.close_summary();
+                }
+                true
+            }
+            Err(e) => {
+                self.error
+                    .set(Some(format!("Could not save preferences: {e:#}")));
+                false
+            }
+        }
     }
 
     pub fn go(self, cmd: Command) {
@@ -612,10 +705,36 @@ impl Controller {
                 });
                 return Ok(());
             }
+            ToggleFolder(folder) => {
+                self.data.with(|ws| {
+                    let collapsed = &mut ws.library.project_mut().collapsed;
+                    if !collapsed.remove(&folder) {
+                        collapsed.insert(folder);
+                    }
+                });
+                self.notes_revision.update(|r| *r += 1);
+                return self
+                    .data
+                    .with(|ws| ws.library.remember())
+                    .context("Cannot remember folded folders");
+            }
             Recover => self.data.with(Workspace::recover)?,
             _ if !self.save() => return Ok(()),
             Save => return Ok(()),
+            AddFolder(parent, name) => {
+                self.data
+                    .with(|ws| ws.library.project_mut().add_folder(&parent, &name))?;
+                self.revision.update(|r| *r += 1);
+                self.go(Dismiss);
+                if self.narrow.get_untracked() {
+                    self.drawer.set(true);
+                }
+                return Ok(());
+            }
             Palette(mode) => {
+                if mode == Mode::Settings && self.data.with(|ws| ws.editing) {
+                    self.editor.blur();
+                }
                 self.drawer.set(false);
                 self.error.set(None);
                 self.palette.set(Some(mode));
@@ -625,6 +744,18 @@ impl Controller {
                 self.palette.set(None);
                 self.editor.focus();
                 self.editor.insert_text(format!("[[{title}]]"));
+                return Ok(());
+            }
+            Model(model) => {
+                if self.configure(|prefs| {
+                    if let Some(id) = model {
+                        prefs.models.insert(prefs.provider, id);
+                    } else {
+                        prefs.models.remove(&prefs.provider);
+                    }
+                }) {
+                    self.go(Palette(Mode::Settings));
+                }
                 return Ok(());
             }
             Summary if self.summary.with_untracked(Option::is_some) => {
@@ -647,11 +778,13 @@ impl Controller {
             }
             _ => self.data.with(|ws| -> Result<()> {
                 let previous = ws.location();
+                let remember = matches!(cmd, Move(_) | Open { .. });
                 ws.navigate(cmd)?;
                 let current = ws.location();
                 // A preference write can fail after the note has already opened.
                 // Keep the displayed editor in sync with its actual save target.
-                if (current.project, current.note) != (previous.project, previous.note)
+                if (remember
+                    || (current.project, current.note) != (previous.project, previous.note))
                     && let Err(e) = ws.library.remember()
                 {
                     warning = Some(format!("Cannot remember the open note: {e:#}"));
@@ -676,6 +809,8 @@ impl Controller {
             .data
             .with(|ws| ws.library.note().map_or(0, |n| n.words));
         self.stats.set((words, false));
+        self.theme
+            .set(self.data.with(|ws| ws.library.preferences.theme));
         self.revision.update(|r| *r += 1);
         Ok(())
     }

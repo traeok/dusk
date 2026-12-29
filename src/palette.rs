@@ -1,7 +1,8 @@
 use crate::{
     app::{Command, Controller, bind_key},
-    store::Library,
+    store::{Library, join},
     style::*,
+    summary::{self, Model},
 };
 use nsh_core::{
     desktop::{WindowAttributes, WindowKind, WindowPosition},
@@ -14,6 +15,11 @@ use regex::RegexBuilder;
 pub(crate) enum Mode {
     Search,
     New,
+    NewIn(usize),
+    NewFolder(Option<usize>),
+    Move,
+    Settings,
+    Models,
     Projects,
     NewProject,
     Link,
@@ -77,11 +83,52 @@ fn choices(mode: Mode, query: &str, library: &Library) -> Vec<Choice> {
         }
         return results;
     }
-    if mode == Mode::New {
-        if let Some(note) = project.find(query) {
+    if let Mode::NewFolder(parent) = mode {
+        if !query.is_empty() {
+            let folder = parent.map_or("", |i| &project.folders[i]);
+            results.push(Choice::new(
+                Icon::NewFolder,
+                format!("Create “{query}”"),
+                if folder.is_empty() {
+                    &project.name
+                } else {
+                    folder
+                },
+                Command::AddFolder(folder.to_owned(), query.into()),
+            ));
+        }
+        return results;
+    }
+    if mode == Mode::Move {
+        let current = library.note().map_or("", |note| note.folder());
+        for folder in std::iter::once("").chain(project.folders.iter().map(String::as_str)) {
+            let label = if folder.is_empty() {
+                "Project root"
+            } else {
+                folder
+            };
+            if current != folder && label.to_lowercase().contains(&query.to_lowercase()) {
+                results.push(Choice::new(
+                    Icon::Folder,
+                    label,
+                    &project.name,
+                    Command::Move(folder.into()),
+                ));
+            }
+        }
+        return results;
+    }
+    if matches!(mode, Mode::New | Mode::NewIn(_)) {
+        let folder = if let Mode::NewIn(i) = mode {
+            project.folders[i].as_str()
+        } else {
+            ""
+        };
+        let key = join(folder, query);
+        if let Some(note) = project.find(&key) {
             results.push(Choice::new(
                 Icon::Note,
-                &project.notes[note].title,
+                &project.notes[note].key,
                 "Open existing",
                 Command::Open {
                     project: library.current,
@@ -92,9 +139,9 @@ fn choices(mode: Mode, query: &str, library: &Library) -> Vec<Choice> {
         } else if !query.is_empty() {
             results.push(Choice::new(
                 Icon::Plus,
-                format!("Create “{query}”"),
+                format!("Create “{key}”"),
                 &project.name,
-                Command::Create(query.into()),
+                Command::Create(key),
             ));
         }
         return results;
@@ -112,14 +159,16 @@ fn choices(mode: Mode, query: &str, library: &Library) -> Vec<Choice> {
             let note = &group.notes[i];
             let rank = if query.is_empty() {
                 0
-            } else if let Some(found) = matcher.as_ref().and_then(|r| r.find(&note.title)) {
-                if found.len() == note.title.len() {
+            } else if let Some(found) = matcher.as_ref().and_then(|r| r.find(note.title())) {
+                if found.len() == note.title().len() {
                     0
                 } else if found.start() == 0 {
                     1
                 } else {
                     2
                 }
+            } else if matcher.as_ref().is_some_and(|r| r.is_match(&note.key)) {
+                2
             } else if mode == Mode::Search
                 && matcher.as_ref().is_some_and(|r| r.is_match(&note.body))
             {
@@ -159,7 +208,15 @@ fn choices(mode: Mode, query: &str, library: &Library) -> Vec<Choice> {
         let group = &library.projects[p];
         let note = &group.notes[i];
         let command = if mode == Mode::Link {
-            Command::Insert(note.title.clone())
+            // Root notes need an explicit path when a sibling could shadow them.
+            let key = if note.folder().is_empty()
+                && library.note().is_some_and(|n| !n.folder().is_empty())
+            {
+                format!("/{}", note.key)
+            } else {
+                note.key.clone()
+            };
+            Command::Insert(key)
         } else {
             Command::Open {
                 project: p,
@@ -177,7 +234,7 @@ fn choices(mode: Mode, query: &str, library: &Library) -> Vec<Choice> {
         } else {
             Icon::Note
         };
-        results.push(Choice::new(image, &note.title, hint, command));
+        results.push(Choice::new(image, &note.key, hint, command));
     }
     if results.len() > 1
         && matches!(results[0].command, Command::Create(_) | Command::Insert(_))
@@ -189,8 +246,48 @@ fn choices(mode: Mode, query: &str, library: &Library) -> Vec<Choice> {
     results
 }
 
+fn model_choices(models: &[Model], query: &str, selected: Option<&str>) -> Vec<Choice> {
+    let needle = query.trim().to_lowercase();
+    let mut results = Vec::new();
+    if "cli default".contains(&needle) {
+        results.push(Choice::new(
+            if selected.is_none() {
+                Icon::Check
+            } else {
+                Icon::Spark
+            },
+            "CLI default",
+            "",
+            Command::Model(None),
+        ));
+    }
+    for model in models {
+        if model.id.to_lowercase().contains(&needle) || model.label.to_lowercase().contains(&needle)
+        {
+            let icon = if Some(model.id.as_str()) == selected {
+                Icon::Check
+            } else {
+                Icon::Spark
+            };
+            let hint = if model.id == model.label {
+                ""
+            } else {
+                &model.id
+            };
+            results.push(Choice::new(
+                icon,
+                &model.label,
+                hint,
+                Command::Model(Some(model.id.clone())),
+            ));
+        }
+    }
+    results
+}
+
 impl Controller {
     pub fn overlay(self, mode: Mode) -> View {
+        let ui = colors();
         view()
             .absolute()
             .left(px(0.))
@@ -218,9 +315,13 @@ impl Controller {
                     .rounded(px(15.))
                     .shadow_2xl()
                     .border_1()
-                    .border_color(rgb(0x464353))
+                    .border_color(rgb(ui.line))
                     .overflow_hidden()
-                    .child(self.palette_view(mode, false)),
+                    .child(if mode == Mode::Settings {
+                        self.settings()
+                    } else {
+                        self.palette_view(mode, false)
+                    }),
             )
     }
 
@@ -240,17 +341,29 @@ impl Controller {
             .on_open_change(move |_: &desktop::OpenChange| {
                 self.popup.replace(None);
             })
-            .content(move || self.palette_view(Mode::Search, true))
+            .content(move || {
+                provide_context(self.theme.get_untracked().colors());
+                self.palette_view(Mode::Search, true)
+            })
     }
 
     fn palette_view(self, mode: Mode, detached: bool) -> View {
+        let ui = colors();
         let (icon, prompt, hint) = match mode {
             Mode::Search => (
                 Icon::Search,
                 "Search notes or type a new title",
                 "Type a title to create a note",
             ),
-            Mode::New => (Icon::Pen, "Note title", "Type a title and press Enter"),
+            Mode::New | Mode::NewIn(_) => (Icon::Pen, "Note title", "Type a title and press Enter"),
+            Mode::NewFolder(_) => (
+                Icon::NewFolder,
+                "Folder name",
+                "Type a folder name and press Enter",
+            ),
+            Mode::Move => (Icon::Folder, "Move note to…", "No matching folders"),
+            Mode::Models => (Icon::Spark, "Filter models", "No matching models"),
+            Mode::Settings => unreachable!(),
             Mode::Projects => (
                 Icon::Folder,
                 "Find or create a project",
@@ -267,14 +380,44 @@ impl Controller {
                 "Type a title to insert a link",
             ),
         };
+        let catalog = stored(Vec::<Model>::new());
+        let query_text = stored(String::new());
         let filter = move |query: &str| {
-            self.data
-                .with(|ws| choices(mode, query.trim(), &ws.library))
+            self.data.with(|ws| {
+                if mode == Mode::Models {
+                    let prefs = &ws.library.preferences;
+                    let model = prefs.models.get(&prefs.provider).map(String::as_str);
+                    catalog.with(|models| model_choices(models, query, model))
+                } else {
+                    choices(mode, query.trim(), &ws.library)
+                }
+            })
         };
         let results = stored(filter(""));
         let version = signal(0u64);
         let selected = signal(0usize);
         let list = element_ref();
+        let refresh = signal(0u64);
+        let status = signal(None::<String>);
+        if mode == Mode::Models {
+            let provider = self.data.with(|ws| ws.library.preferences.provider);
+            effect(move || {
+                refresh.get();
+                status.set(Some(format!("Loading models from {}…", provider.name())));
+                spawn(async move {
+                    match summary::models(provider).await {
+                        Ok(models) => {
+                            catalog.replace(models);
+                            results.replace(query_text.with(|text| filter(text)));
+                            selected.set(0);
+                            version.update(|v| *v += 1);
+                            status.set(None);
+                        }
+                        Err(e) => status.set(Some(format!("{e:#}"))),
+                    }
+                });
+            });
+        }
         let submit = move |edit: bool| {
             let chosen = results.with(|r| {
                 r.get(selected.get_untracked())
@@ -304,10 +447,13 @@ impl Controller {
             .flex_1()
             .p(px(0.))
             .text_size(px(17.))
-            .text_color(rgb(TEXT))
-            .placeholder_color(rgb(MUTED))
-            .selection_color(rgb(ACCENT))
+            .text_color(rgb(ui.text))
+            .placeholder_color(rgb(ui.muted))
+            .selection_color(rgb(ui.accent))
             .on_change(move |query: &str| {
+                if mode == Mode::Models {
+                    query_text.replace(query.to_owned());
+                }
                 results.replace(filter(query));
                 self.error.set(None);
                 selected.set(0);
@@ -317,15 +463,28 @@ impl Controller {
             .on_submit(move |_: &str| submit(false));
         view()
             .key(format!("{mode:?}"))
-            .bg(rgb(SURFACE))
+            .bg(rgb(ui.surface))
             .when(detached, |v| v.flex_1())
             .child(
                 row()
                     .px(px(18.))
                     .h(px(62.))
                     .gap(px(14.))
-                    .child(icon.draw(20., ACCENT))
+                    .when(mode == Mode::Models, |s| {
+                        s.child(tool(Icon::Left, "Back to settings", move || {
+                            self.go(Command::Palette(Mode::Settings))
+                        }))
+                    })
+                    .when(mode != Mode::Models, |s| s.child(icon.draw(20., ui.accent)))
                     .child(field)
+                    .when(mode == Mode::Models, |s| {
+                        s.child(
+                            tool(Icon::Refresh, "Reload models", move || {
+                                refresh.update(|v| *v += 1)
+                            })
+                            .test_id("reload-models"),
+                        )
+                    })
                     .child(tool(Icon::Close, "Dismiss", move || {
                         self.go(Command::Dismiss)
                     })),
@@ -342,7 +501,7 @@ impl Controller {
                         results.with(|r| {
                             let mut menu = view().gap(px(2.));
                             if r.is_empty() {
-                                return menu.child(label(hint, 14., MUTED).p(px(20.)));
+                                return menu.child(label(hint, 14., ui.muted).p(px(20.)));
                             }
                             menu = menu.p(px(8.));
                             for (i, item) in r.iter().enumerate() {
@@ -356,20 +515,22 @@ impl Controller {
                                         .px(px(12.))
                                         .justify_start()
                                         .child(
-                                            item.icon
-                                                .draw(17., if active { ACCENT } else { MUTED }),
+                                            item.icon.draw(
+                                                17.,
+                                                if active { ui.accent } else { ui.muted },
+                                            ),
                                         )
                                         .child(
                                             label(
                                                 item.label.clone(),
                                                 14.,
-                                                if active { TEXT } else { SECONDARY },
+                                                if active { ui.text } else { ui.secondary },
                                             )
                                             .flex_1()
                                             .truncate(),
                                         )
                                         .child(
-                                            label(item.hint.clone(), 12., MUTED)
+                                            label(item.hint.clone(), 12., ui.muted)
                                                 .max_w(relative(0.32))
                                                 .truncate(),
                                         );
@@ -381,8 +542,8 @@ impl Controller {
                                     });
                                     choice = choice
                                         .element_ref(&active_ref)
-                                        .bg(rgb(HIGHLIGHT))
-                                        .child(Icon::Enter.draw(14., ACCENT));
+                                        .bg(rgb(ui.highlight))
+                                        .child(Icon::Enter.draw(14., ui.accent));
                                 }
                                 menu = menu.child(choice);
                             }
@@ -392,14 +553,17 @@ impl Controller {
             )
             .child(dynamic(move || {
                 if let Some(error) = self.error.get() {
-                    return Some(label(error, 13., WARM).p(px(12.)).into_element());
+                    return Some(label(error, 13., ui.warm).p(px(12.)).into_element());
+                }
+                if let Some(message) = status.get() {
+                    return Some(label(message, 13., ui.secondary).p(px(14.)).into_element());
                 }
                 (is_desktop() && (detached || window().width.0 > 520.)).then(|| {
                     row()
                         .px(px(18.))
                         .gap(px(16.))
                         .h(px(42.))
-                        .bg(rgb(PANEL))
+                        .bg(rgb(ui.panel))
                         .child(key("↵  Select"))
                         .when(mode == Mode::Search, |s| s.child(key("Shift ↵  Edit")))
                         .child(spacer())

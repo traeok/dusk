@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    name: Package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-4-dev libssl-dev
+          cargo build --release --locked
+          tar -czf Dusk-linux-x86_64.tar.gz -C target/release dusk
+
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        run: |
+          sh scripts/bundle-macos.sh
+          ditto -c -k --keepParent target/release/Dusk.app Dusk-macos-arm64.zip
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --release --locked
+          Compress-Archive -Path target/release/dusk.exe -DestinationPath Dusk-windows-x86_64.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ runner.os }}
+          path: Dusk-*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: packages
+          merge-multiple: true
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "dusk") | .version')
+          gh release create "v$version" --target "$GITHUB_SHA" --title "Dusk v$version" --generate-notes \
+            packages/Dusk-linux-x86_64.tar.gz \
+            packages/Dusk-macos-arm64.zip \
+            packages/Dusk-windows-x86_64.zip

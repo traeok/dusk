@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "ios")]
+use nsh_platform_ios as native;
 #[cfg(target_os = "linux")]
 use nsh_platform_linux as native;
 #[cfg(target_os = "macos")]
@@ -26,6 +28,12 @@ fn set_app_icon() {
     }
 }
 
+#[cfg(target_os = "ios")]
+fn main() {
+    native::run_app(native::AppSource::Rust(dusk::root()), Default::default());
+}
+
+#[cfg(not(target_os = "ios"))]
 fn main() -> std::process::ExitCode {
     #[cfg(target_os = "macos")]
     set_app_icon();

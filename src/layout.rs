@@ -1,37 +1,72 @@
 use crate::{
-    app::{Command, Controller, Page, Summary, Workspace, bind_key},
+    app::{
+        Command, Controller, Page, RenameTarget, SUMMARIZE_SHORTCUT, Summary, Workspace, bind_key,
+    },
     editor::Format,
-    palette::Mode,
+    palette::{Mode, Popover},
     preferences::Density,
     reader,
-    store::{Entry, split},
+    store::{Entry, EntryGroup, split},
     style::{Icon as I, *},
 };
 use chrono::{DateTime, Local};
 use nsh_core::{
-    element::{desktop, input},
+    DragEvent, DragValue, PointerEvents, SubmitBehavior, TransformKind,
+    element::{Input, desktop, input},
     prelude::*,
 };
+use std::{collections::HashSet, rc::Rc};
+
+mod browser;
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct SidebarSelection {
+    anchor: Entry,
+    entries: HashSet<Entry>,
+}
 
 impl Controller {
     pub fn workspace(self) -> View {
-        view().flex_1().child(dynamic(move || {
-            let theme = self.theme.get();
-            provide_context(theme.colors());
-            self.workspace_body()
-        }))
-    }
-
-    fn workspace_body(self) -> View {
-        let ui = colors();
-        let pinned = computed(move || !self.narrow.get() && self.sidebar.get());
+        provide_context(self.theme);
+        let pinned = computed(move || !self.drawer_mode.get() && self.sidebar.get());
         let compact = computed(|| window().width.0 < 640.);
+        let sidebar_opacity = animated_value(1.);
+        effect(move || {
+            if pinned.get() && !reduce_motion() {
+                sidebar_opacity.set(0.);
+                let _ = sidebar_opacity.timing(1., 220., Easing::EaseOut);
+            }
+        });
+        // Rebuilding the reader after a task toggle should keep the text steady.
+        let reading = computed(move || {
+            self.revision.get();
+            self.data.with(|ws| {
+                (!ws.editing && ws.page == Page::Note)
+                    .then(|| (ws.library.current, ws.library.project().active))
+            })
+        });
+        let reader_opacity = animated_value(1.);
+        effect(move || {
+            if reading.get().is_some() && !reduce_motion() {
+                reader_opacity.set(0.35);
+                let _ = reader_opacity.timing(1., 220., Easing::EaseOut);
+            }
+        });
         let body = view()
             .flex_row()
             .flex_1()
             .min_h(px(0.))
+            .pointer_events(move || {
+                if self.palette.get().is_some() {
+                    PointerEvents::None
+                } else {
+                    PointerEvents::Auto
+                }
+            })
             .child(dynamic(move || {
-                pinned.get().then(|| self.sidebar_view(false))
+                pinned
+                    .get()
+                    .then(|| self.sidebar_view(false).bind_opacity(&sidebar_opacity))
             }))
             .child(
                 view()
@@ -39,7 +74,7 @@ impl Controller {
                     .flex_1()
                     .min_w(px(0.))
                     .child(dynamic(move || {
-                        if self.palette.get().is_some() {
+                        if self.palette.get().is_some() || self.popover.get().is_some() {
                             return None;
                         }
                         self.error.get().map(|e| self.warning(e))
@@ -48,7 +83,7 @@ impl Controller {
                         self.revision.get();
                         let small = compact.get();
                         self.data.with(|ws| match ws.page {
-                            Page::Note => self.note(ws, small),
+                            Page::Note => self.note(ws, small, reader_opacity),
                             Page::Calendar(month) => self.calendar(ws, month, small).into_element(),
                             Page::Graph => self.graph(ws).into_element(),
                         })
@@ -57,8 +92,9 @@ impl Controller {
         view()
             .test_id("workspace")
             .flex_1()
-            .bg(rgb(ui.paper))
-            .text_color(rgb(ui.text))
+            .bg(move || rgb(self.theme.get().colors().paper))
+            .text_color(move || rgb(self.theme.get().colors().text))
+            .when(!reduce_motion(), fade_colors)
             .pt_safe_area()
             .pb(|| keyboard_height().max(safe_area().bottom))
             .child(dynamic(move || {
@@ -69,22 +105,140 @@ impl Controller {
             }))
             .child(body)
             .child(dynamic(move || {
-                (self.narrow.get() && self.drawer.get()).then(|| {
+                self.drawer_mode.get().then(|| self.drawer_layer())
+            }))
+            .child(dynamic(move || {
+                self.popover.get().map(|(popover, anchor)| match popover {
+                    Popover::Create(mode) => self.creation_popover(mode, anchor).into_element(),
+                    Popover::Browse => self.browser_popover(anchor).into_element(),
+                })
+            }))
+            // Only opening the overlay starts its entrance. Reactive style
+            // changes inside it must not recreate its animation bindings.
+            .child(when(
+                move || self.palette.get().is_some(),
+                move || self.overlay(),
+            ))
+            .child(dynamic(move || {
+                self.link_countdown
+                    .get()
+                    .map(|seconds| self.link_notice(seconds))
+            }))
+    }
+
+    fn link_notice(self, seconds: u8) -> View {
+        let ui = colors();
+        let message = match seconds {
+            0 => "Link update pending".to_owned(),
+            1 => "Updating links in 1 second".to_owned(),
+            _ => format!("Updating links in {seconds} seconds"),
+        };
+        view()
+            .absolute()
+            .left(px(12.))
+            .right(px(12.))
+            .bottom(move || keyboard_height().max(safe_area().bottom) + px(16.))
+            .items_center()
+            .pointer_events(PointerEvents::BoxNone)
+            .child(
+                row()
+                    .test_id("link-notice")
+                    .max_w(relative(1.))
+                    .px(px(12.))
+                    .py(px(7.))
+                    .gap(px(10.))
+                    .rounded(px(12.))
+                    .shadow_lg()
+                    .border_1()
+                    .border_color(rgb(ui.line))
+                    .bg(rgb(ui.surface))
+                    .child(I::Link.draw(16., ui.accent))
+                    .child(label(message, 14., ui.text).flex_shrink_1())
+                    .child(
+                        button("Keep links as is", move || self.cancel_links())
+                            .test_id("cancel-links")
+                            .px(px(9.))
+                            .bg(rgb(ui.highlight))
+                            .child(
+                                label("Keep links as is", 13., ui.accent)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            ),
+                    ),
+            )
+    }
+
+    fn drawer_layer(self) -> View {
+        let auto_hide = self.auto_hide_sidebar.get();
+        let present = signal(false);
+        let progress = animated_value(0.);
+        effect(move || {
+            let open = self.drawer.get();
+            if !auto_hide || reduce_motion() {
+                progress.set(if open { 1. } else { 0. });
+                present.set(open);
+            } else if open {
+                present.set(true);
+                let _ = progress.timing(1., 260., Easing::Bezier(0.2, 0., 0.2, 1.));
+            } else if present.get_untracked() {
+                // Reopening replaces this animation, so its completion cannot hide the drawer.
+                let exit = progress.timing(0., 210., Easing::EaseIn);
+                spawn(async move {
+                    if exit.await && !self.drawer.get_untracked() {
+                        present.set(false);
+                    }
+                });
+            }
+        });
+        let offset = progress.interpolate(&[0., 1.], &[-28., 0.]);
+        view()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .size_full()
+            .pointer_events(PointerEvents::BoxNone)
+            .child(dynamic(move || {
+                present.get().then(|| {
+                    let mut panel = self.sidebar_view(true);
+                    let opacity = if auto_hide {
+                        panel = panel.bind_transform(TransformKind::TranslateX, &offset);
+                        progress
+                    } else {
+                        settle(0., 1., 210.)
+                    };
                     view()
-                        .absolute()
-                        .top(px(0.))
-                        .left(px(0.))
                         .size_full()
                         .flex_row()
                         .pt_safe_area()
                         .pb_safe_area()
-                        .bg(rgba(0x05050bb0))
-                        .child(self.sidebar_view(true))
+                        .pointer_events(move || {
+                            if self.drawer.get() {
+                                PointerEvents::Auto
+                            } else {
+                                PointerEvents::None
+                            }
+                        })
+                        .accessibility_elements_hidden(move || !self.drawer.get())
+                        .when(!auto_hide, |v| v.bg(rgba(0x05050bb0)))
+                        .bind_opacity(&opacity)
+                        .child(panel)
                         .child(view().flex_1().on_press(move || self.drawer.set(false)))
                 })
             }))
             .child(dynamic(move || {
-                self.palette.get().map(|mode| self.overlay(mode))
+                (auto_hide && !self.drawer.get()).then(|| {
+                    view()
+                        .test_id("sidebar-edge")
+                        .absolute()
+                        .top(px(TITLE_BAR_HEIGHT))
+                        .bottom(px(0.))
+                        .left(px(0.))
+                        .w(px(8.))
+                        .on_mouse_enter(move |_: &MouseEvent| {
+                            if !self.in_palette() {
+                                self.drawer.set(true);
+                            }
+                        })
+                })
             }))
     }
 
@@ -94,7 +248,7 @@ impl Controller {
         let available = window().width.0 - if pinned { SIDE } else { controls_width };
         let compact = compact || available < 640.;
         let toggle = tool(
-            if self.narrow.get() {
+            if self.drawer_mode.get() {
                 I::Menu
             } else {
                 I::Sidebar
@@ -177,12 +331,32 @@ impl Controller {
                 )
                 .child(I::Right.draw(12., ui.quiet));
         }
-        right = right.child(
-            label(title.to_owned(), 13.5, ui.secondary)
-                .font_weight(FontWeight::MEDIUM)
-                .flex_1()
-                .truncate(),
-        );
+        let title = label(title.to_owned(), 13.5, ui.secondary)
+            .font_weight(FontWeight::MEDIUM)
+            .truncate();
+        if ws.page == Page::Note && ws.library.note().is_some() {
+            right = right
+                .child(self.popover_button(Popover::Browse, |open| {
+                    button("Browse project notes", open)
+                        .test_id("breadcrumb")
+                        .min_w(px(0.))
+                        .flex_shrink_1()
+                        .px(px(8.))
+                        .gap(px(5.))
+                        .bg(move || {
+                            if matches!(self.popover.get(), Some((Popover::Browse, _))) {
+                                rgb(ui.highlight)
+                            } else {
+                                rgb(ui.paper)
+                            }
+                        })
+                        .child(title.flex_shrink_1())
+                        .child(I::Down.draw(13., ui.muted))
+                }))
+                .child(spacer());
+        } else {
+            right = right.child(title.flex_1());
+        }
         if compact || !pinned {
             right = right.child(tool(I::Search, "Search notes", move || {
                 self.go(Command::Palette(Mode::Search))
@@ -192,24 +366,34 @@ impl Controller {
             if let Some(i) = ws.library.project().active
                 && !ws.library.project().folders.is_empty()
             {
+                let group = ws.library.group([Entry::Note(i)]);
                 right = right.child(
                     tool(I::Move, "Move note", move || {
-                        self.go(Command::Palette(Mode::Move(i)))
+                        self.go(Command::Palette(Mode::Move(group.clone())))
                     })
                     .test_id("move-note"),
                 );
             }
-            if is_desktop() {
+            if is_desktop() && ws.library.preferences.summaries_enabled {
+                bind_key(SUMMARIZE_SHORTCUT, move || {
+                    if !self.in_palette() {
+                        self.go(Command::Summary);
+                    }
+                });
                 right = right.child(
                     button(
-                        format!("Summarize with {}", ws.library.preferences.provider.name()),
+                        format!(
+                            "Summarize with {}   {}",
+                            ws.library.preferences.provider.name(),
+                            key_label(SUMMARIZE_SHORTCUT)
+                        ),
                         move || self.go(Command::Summary),
                     )
                     .test_id("summary")
                     .px(px(if compact { 7. } else { 10. }))
                     .mr(px(if compact { 0. } else { 4. }))
                     .child(I::Spark.draw(16., ui.accent))
-                    .when(!compact, |s| s.child(label("Summary", 13., ui.secondary))),
+                    .when(!compact, |s| s.child(label("Summarize", 13., ui.secondary))),
                 );
             }
             if compact {
@@ -262,8 +446,14 @@ impl Controller {
         nsh_base::title_bar()
             .h(px(TITLE_BAR_HEIGHT))
             .bg(rgb(if pinned { ui.panel } else { ui.paper }))
+            .when(!reduce_motion(), fade_colors)
             .child(left)
-            .child(right.h_full().bg(rgb(ui.paper)))
+            .child(
+                right
+                    .h_full()
+                    .bg(rgb(ui.paper))
+                    .when(!reduce_motion(), fade_colors),
+            )
     }
 
     fn sidebar_view(self, drawer: bool) -> View {
@@ -276,9 +466,12 @@ impl Controller {
                 .mb(px(8.))
                 .gap(px(4.))
                 .child(
-                    button("Switch or create projects", move || {
-                        self.go(Command::Palette(Mode::Projects))
-                    })
+                    self.drop_destination(
+                        button("Switch or create projects", move || {
+                            self.go(Command::Palette(Mode::Projects))
+                        }),
+                        "",
+                    )
                     .test_id("project")
                     .flex_1()
                     .justify_start()
@@ -293,29 +486,36 @@ impl Controller {
                     )
                     .child(I::Down.draw(14., ui.muted)),
                 )
-                .child(tool(
-                    if drawer { I::Close } else { I::Pen },
-                    if drawer { "Close sidebar" } else { "New note" },
-                    move || {
-                        if drawer {
-                            self.drawer.set(false)
-                        } else {
-                            self.go(Command::Palette(Mode::New))
-                        }
-                    },
-                ))
+                .child(if drawer {
+                    tool(I::Close, "Close sidebar", move || self.drawer.set(false))
+                } else {
+                    self.creation_button(Mode::New, |open| tool(I::Pen, "New note", open))
+                })
         });
         let mut side = view()
+            .test_id("sidebar-panel")
             .on_context_menu(move |e: &ContextMenuEvent| self.project_menu(e))
             .bg(rgb(ui.panel))
             .border_r_1()
             .border_color(rgb(ui.line))
+            .when(!reduce_motion(), fade_colors)
             .w(px(SIDE))
             .h_full()
             .flex_shrink_0()
             .overflow_hidden();
-        if drawer && is_desktop() {
-            side = side.pt(px(48.));
+        if drawer {
+            side = side
+                .when(is_desktop(), |s| s.pt(px(48.)))
+                .when(!self.auto_hide_sidebar.get(), |s| {
+                    s.bind_transform(TransformKind::TranslateX, &settle(-28., 0., 260.))
+                })
+                .when(self.auto_hide_sidebar.get(), |s| {
+                    s.shadow_lg().on_mouse_leave(move |_: &MouseEvent| {
+                        if !self.in_palette() {
+                            self.drawer.set(false);
+                        }
+                    })
+                });
         }
         side.child(
             view()
@@ -348,7 +548,7 @@ impl Controller {
                     let mut nav = view().mt(px(13.)).gap(px(2.));
                     if drawer {
                         nav = nav.child(
-                            button("New note", move || self.go(Command::Palette(Mode::New)))
+                            self.creation_button(Mode::New, |open| button("New note", open))
                                 .justify_start()
                                 .h(px(44.))
                                 .px(px(11.))
@@ -405,7 +605,8 @@ impl Controller {
                     }
                     let count = self.data.with(|ws| ws.library.project().notes.len());
                     nav.child(rule().mt(px(14.)).mb(px(10.))).child(
-                        row()
+                        self.drop_destination(row(), "")
+                            .test_id("notes-root")
                             .pl(px(11.))
                             .pr(px(2.))
                             .mb(px(6.))
@@ -414,17 +615,15 @@ impl Controller {
                             .child(label(count.to_string(), 12., ui.muted))
                             .child(spacer())
                             .child(
-                                tool(I::NewFolder, "New folder", move || {
-                                    self.go(Command::Palette(Mode::NewFolder(None)))
+                                self.creation_button(Mode::NewFolder(None), |open| {
+                                    tool(I::NewFolder, "New folder", open)
                                 })
                                 .test_id("new-folder"),
                             )
                             .child(
-                                tool(
-                                    I::Plus,
-                                    format!("New note   {}", shortcut("N")),
-                                    move || self.go(Command::Palette(Mode::New)),
-                                )
+                                self.creation_button(Mode::New, |open| {
+                                    tool(I::Plus, format!("New note   {}", shortcut("N")), open)
+                                })
                                 .test_id("new-note"),
                             ),
                     )
@@ -451,7 +650,7 @@ impl Controller {
                 .child(
                     tool(
                         I::Refresh,
-                        format!("Reload projects   {}", shortcut("R")),
+                        format!("Refresh all projects   {}", shortcut("R")),
                         move || self.go(Command::Reload),
                     )
                     .test_id("refresh"),
@@ -465,52 +664,242 @@ impl Controller {
         )
     }
 
+    fn drop_destination(self, target: View, folder: &str) -> View {
+        let ui = colors();
+        let over = signal(false);
+        let folder = folder.to_owned();
+        let destination = folder.clone();
+        target
+            .rounded(px(8.))
+            .outline(px(1.))
+            .outline_color(move || if over.get() { rgb(ui.accent) } else { rgba(0) })
+            .bg(move || {
+                if over.get() {
+                    rgb(ui.highlight)
+                } else {
+                    rgba(0)
+                }
+            })
+            .can_drop(move |value: &DragValue| {
+                value
+                    .downcast_ref::<EntryGroup>()
+                    .is_some_and(|group| group.can_move_to(&destination))
+            })
+            .on_drag_enter(move |_: &DragEvent| over.set(true))
+            .on_drag_leave(move |_: &DragEvent| over.set(false))
+            .on_drop(move |event: &DragEvent| {
+                over.set(false);
+                let Some(group) = event.value.downcast_ref::<EntryGroup>() else {
+                    return;
+                };
+                self.go(Command::Move(group.clone(), folder.clone()));
+            })
+    }
+
+    fn sidebar_item(self, item: Entry, key: &str, icon: I, drag: EntryGroup) -> View {
+        let ui = colors();
+        let preview = if drag.entries.len() > 1 {
+            plural(drag.entries.len(), "item")
+        } else {
+            split(key).1.to_owned()
+        };
+        button_view(key.to_owned())
+            .drag_value(DragValue::new(drag))
+            .drag_preview(
+                row()
+                    .max_w(px(SIDE - 28.))
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(9.))
+                    .bg(rgb(ui.surface))
+                    .border_1()
+                    .border_color(rgb(ui.accent))
+                    .shadow_lg()
+                    .child(icon.draw(16., ui.accent))
+                    .child(label(preview, 14., ui.text).truncate()),
+            )
+            .on_focus(move || self.sidebar_selection.set(Some(item)))
+            .on_blur(move || {
+                if self.sidebar_selection.get_untracked() == Some(item) {
+                    self.sidebar_selection.set(None);
+                }
+            })
+    }
+
+    fn rename_field(self, target: RenameTarget, name: String, size: f32) -> Input {
+        let ui = colors();
+        let entry = target.entry();
+        input()
+            .test_id("rename")
+            .label(if matches!(entry, Entry::Folder(_)) {
+                "Folder name"
+            } else {
+                "Note title"
+            })
+            .default_value(name.clone())
+            .auto_focus(true)
+            .select_text_on_focus(true)
+            .submit_behavior(SubmitBehavior::Submit)
+            .min_w(px(0.))
+            .px(px(5.))
+            .py(px(0.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgb(ui.accent))
+            .bg(rgb(ui.paper))
+            .text_color(rgb(ui.text))
+            .selection_color(rgb(ui.accent))
+            .text_size(px(size))
+            .font_weight(FontWeight::MEDIUM)
+            .on_change(move |_: &str| self.error.set(None))
+            .on_submit(move |value: &str| {
+                let value = value.trim();
+                if value == name {
+                    self.go(Command::Dismiss);
+                } else {
+                    self.go(Command::Rename(entry, value.to_owned()));
+                }
+            })
+            .on_blur(move || {
+                if self.renaming.get_untracked() == Some(target) {
+                    self.renaming.set(None);
+                    self.error.set(None);
+                }
+            })
+    }
+
+    fn select_entry(self, item: Entry, order: &[Entry], event: &PressEvent) -> bool {
+        let modifiers = event.modifiers;
+        let toggle = modifiers.cmd || modifiers.ctrl;
+        if !toggle && !modifiers.shift {
+            return false;
+        }
+        let mut selection = self.selected_entries.get_untracked().unwrap_or_else(|| {
+            let active = self.data.with(|ws| {
+                ws.library
+                    .project()
+                    .active
+                    .map(Entry::Note)
+                    .filter(|entry| ws.page == Page::Note && order.contains(entry))
+            });
+            SidebarSelection {
+                anchor: active.unwrap_or(item),
+                entries: active.into_iter().collect(),
+            }
+        });
+        if modifiers.shift {
+            let end = order.iter().position(|&entry| entry == item).unwrap();
+            let start = order
+                .iter()
+                .position(|&i| i == selection.anchor)
+                .unwrap_or(end);
+            if !toggle {
+                selection.entries.clear();
+            }
+            selection
+                .entries
+                .extend(&order[start.min(end)..=start.max(end)]);
+        } else {
+            selection.anchor = item;
+            if !selection.entries.remove(&item) {
+                selection.entries.insert(item);
+            }
+        }
+        self.sidebar_selection.set(Some(item));
+        self.selected_entries.set(Some(selection));
+        true
+    }
+
     fn notes(self, ws: &Workspace) -> impl IntoElement + use<> {
         let ui = colors();
+        let renaming = self.renaming.get();
         let project = ws.library.project();
         let density = ws.library.preferences.density;
         let current = ws.library.current;
         let roomy = density == Density::Roomy;
         let compact = density == Density::Compact;
-        let mut children = std::collections::HashMap::<_, Vec<_>>::new();
-        for (i, path) in project.folders.iter().enumerate() {
-            children
-                .entry(split(path).0)
-                .or_default()
-                .push(Entry::Folder(i));
-        }
-        for &i in &project.recent {
-            children
-                .entry(project.notes[i].folder())
-                .or_default()
-                .push(Entry::Note(i));
-        }
-        let mut stack = vec![children.remove("").unwrap_or_default().into_iter()];
+        let rows = browser::tree_rows(project, &project.collapsed);
+        let order = Rc::new(rows.iter().map(|&(entry, _)| entry).collect::<Vec<_>>());
+        let selection = self.selected_entries.get();
+        let implicit = selection.is_none();
+        let group = ws.library.group(order.iter().copied().filter(|entry| {
+            selection
+                .as_ref()
+                .is_some_and(|s| s.entries.contains(entry))
+        }));
         let mut list = view().px(px(14.)).gap(px(if roomy { 3. } else { 2. }));
         let mut height = 0.;
-        while let Some(items) = stack.last_mut() {
-            let Some(item) = items.next() else {
-                stack.pop();
-                continue;
+        for (item, depth) in rows {
+            let selected = selection
+                .as_ref()
+                .is_some_and(|s| s.entries.contains(&item));
+            let drag = if selected {
+                group.clone()
+            } else {
+                ws.library.group([item])
             };
-            let indent = (stack.len() - 1).min(5) as f32 * 16.;
+            let menu_group = drag.clone();
+            let row_order = order.clone();
+            let indent = depth.min(5) as f32 * 16.;
+            let target = RenameTarget::Row(item);
+            let rename = renaming == Some(target);
             let i = match item {
                 Entry::Folder(i) => {
                     let path = &project.folders[i];
                     let open = !project.collapsed.contains(path);
-                    if open && let Some(nested) = children.remove(path.as_str()) {
-                        stack.push(nested.into_iter());
-                    }
                     let toggle = Command::ToggleFolder(path.clone());
                     let arrow = if open { I::Down } else { I::Right };
+                    if rename {
+                        list = list.child(
+                            row()
+                                .test_id(&format!("folder-{i}"))
+                                .h(px(34.))
+                                .pl(px(indent + 5.))
+                                .gap(px(5.))
+                                .child(arrow.draw(13., ui.muted))
+                                .child(I::Folder.draw(16., ui.accent))
+                                .child(
+                                    self.rename_field(target, split(path).1.to_owned(), 13.5)
+                                        .h(px(28.))
+                                        .flex_1(),
+                                ),
+                        );
+                        height += 37.;
+                        continue;
+                    }
                     list = list.child(
-                        row()
-                            .on_context_menu(move |e: &ContextMenuEvent| self.folder_menu(e, i))
+                        self.drop_destination(row(), path)
+                            .test_id(&format!("folder-drop-{i}"))
+                            .on_context_menu(move |e: &ContextMenuEvent| {
+                                self.sidebar_menu(e, target, &menu_group)
+                            })
                             .pl(px(indent))
                             .gap(px(1.))
                             .child(
-                                button(path.clone(), move || self.go(toggle.clone()))
+                                self.sidebar_item(item, path, I::Folder, drag)
+                                    .on_press(move |e: &PressEvent| {
+                                        if self.select_entry(item, &row_order, e) {
+                                            return;
+                                        }
+                                        self.sidebar_selection.set(Some(item));
+                                        self.go(toggle.clone());
+                                        self.selected_entries.set(Some(SidebarSelection {
+                                            anchor: item,
+                                            entries: HashSet::from([item]),
+                                        }));
+                                    })
                                     .test_id(&format!("folder-{i}"))
+                                    .bg(move || {
+                                        if selected
+                                            || (implicit
+                                                && self.sidebar_selection.get() == Some(item))
+                                        {
+                                            rgb(ui.highlight)
+                                        } else {
+                                            rgba(0)
+                                        }
+                                    })
                                     .flex_1()
                                     .min_w(px(0.))
                                     .px(px(5.))
@@ -526,15 +915,15 @@ impl Controller {
                                     ),
                             )
                             .child(
-                                tool(I::NewFolder, format!("New folder in {path}"), move || {
-                                    self.go(Command::Palette(Mode::NewFolder(Some(i))))
+                                self.creation_button(Mode::NewFolder(Some(i)), |open| {
+                                    tool(I::NewFolder, format!("New folder in {path}"), open)
                                 })
                                 .test_id(&format!("new-folder-{i}"))
                                 .w(px(28.)),
                             )
                             .child(
-                                tool(I::Plus, format!("New note in {path}"), move || {
-                                    self.go(Command::Palette(Mode::NewIn(i)))
+                                self.creation_button(Mode::NewIn(i), |open| {
+                                    tool(I::Plus, format!("New note in {path}"), open)
                                 })
                                 .test_id(&format!("new-note-{i}"))
                                 .w(px(28.)),
@@ -546,36 +935,67 @@ impl Controller {
                 Entry::Note(i) => i,
             };
             let note = &project.notes[i];
-            let selected = ws.page == Page::Note && project.active == Some(i);
+            let active = ws.page == Page::Note && project.active == Some(i);
+            let selected = selected || (implicit && active);
             let icon = if note.date.is_some() {
                 I::Calendar
             } else {
                 I::Note
             };
+            let size = if compact { 13. } else { 14. };
+            let press = move |e: &PressEvent| {
+                if !self.select_entry(item, &row_order, e) {
+                    self.go(Command::Open {
+                        project: current,
+                        note: i,
+                        edit: false,
+                    });
+                }
+            };
+            let title = if rename {
+                self.rename_field(target, note.title().to_owned(), size)
+                    .h(px(22.))
+                    .into_element()
+            } else {
+                row()
+                    .gap(px(6.))
+                    .child(
+                        label(
+                            note.title().to_owned(),
+                            size,
+                            if selected { ui.text } else { ui.secondary },
+                        )
+                        .line_height(px(19.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .flex_1()
+                        .when(is_desktop(), |title| {
+                            let press = press.clone();
+                            title.focusable(false).on_press(move |e: &PressEvent| {
+                                if e.clicks == 2
+                                    && !e.modifiers.shift
+                                    && !e.modifiers.cmd
+                                    && !e.modifiers.ctrl
+                                {
+                                    self.go(Command::StartRename(target));
+                                } else {
+                                    press(e);
+                                }
+                            })
+                        }),
+                    )
+                    .child(label(
+                        relative_time(note.modified, ws.library.preferences.date_format),
+                        11.,
+                        if selected { ui.accent } else { ui.muted },
+                    ))
+                    .into_element()
+            };
             let mut content = view()
                 .flex_1()
                 .min_w(px(0.))
                 .gap(px(if roomy { 4. } else { 1. }))
-                .child(
-                    row()
-                        .gap(px(6.))
-                        .child(
-                            label(
-                                note.title().to_owned(),
-                                if compact { 13. } else { 14. },
-                                if selected { ui.text } else { ui.secondary },
-                            )
-                            .line_height(px(19.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .flex_1(),
-                        )
-                        .child(label(
-                            relative_time(note.modified, ws.library.preferences.date_format),
-                            11.,
-                            if selected { ui.accent } else { ui.muted },
-                        )),
-                );
+                .child(title);
             if !compact {
                 let preview = if note.preview.is_empty() {
                     "Empty note".into()
@@ -592,15 +1012,14 @@ impl Controller {
                     .truncate(),
                 );
             }
-            let item = button(note.key.clone(), move || {
-                self.go(Command::Open {
-                    project: current,
-                    note: i,
-                    edit: false,
-                })
-            })
+            let item = if rename {
+                row().justify_center()
+            } else {
+                self.sidebar_item(item, &note.key, icon, drag)
+                    .on_press(press)
+            }
             .test_id(&format!("note-{i}"))
-            .on_context_menu(move |e: &ContextMenuEvent| self.note_menu(e, i))
+            .on_context_menu(move |e: &ContextMenuEvent| self.sidebar_menu(e, target, &menu_group))
             .h(px(density.height()))
             .items_start()
             .gap(px(if roomy { 10. } else { 8. }))
@@ -626,16 +1045,18 @@ impl Controller {
             )
             .child(content);
             height += density.height() + if roomy { 3. } else { 2. };
-            list = list.child(if selected {
-                let active = element_ref();
-                spawn(async move {
-                    next_frame().await;
-                    active.reveal(Default::default());
-                });
-                item.element_ref(&active)
-            } else {
-                item
-            });
+            list = list.child(
+                if rename || (active && selection.is_none() && renaming.is_none()) {
+                    let active = element_ref();
+                    spawn(async move {
+                        next_frame().await;
+                        active.reveal(Default::default());
+                    });
+                    item.element_ref(&active)
+                } else {
+                    item
+                },
+            );
         }
         if project.notes.is_empty() && project.folders.is_empty() {
             list = list.child(label("No notes yet", 13., ui.muted).p(px(12.)));
@@ -649,7 +1070,7 @@ impl Controller {
             })
     }
 
-    fn note(self, ws: &Workspace, small: bool) -> AnyElement {
+    fn note(self, ws: &Workspace, small: bool, reader_opacity: AnimatedValue) -> AnyElement {
         let ui = colors();
         let Some(note) = ws.library.note() else {
             return view()
@@ -662,9 +1083,11 @@ impl Controller {
                 .child(
                     row()
                         .gap(px(12.))
-                        .child(primary("New note", I::Plus, move || {
-                            self.go(Command::Palette(Mode::New))
-                        }))
+                        .child(
+                            self.creation_button(Mode::New, |open| {
+                                primary("New note", I::Plus, open)
+                            }),
+                        )
                         .child(
                             button("Open today", move || self.go(Command::Today))
                                 .px(px(12.))
@@ -681,21 +1104,40 @@ impl Controller {
         let editing = ws.editing;
         let backlinks = ws.backlinks.len();
         let active = ws.library.project().active.unwrap();
+        let target = RenameTarget::Header(active);
+        let title = note.title().to_owned();
         let header = view()
-            .on_context_menu(move |e: &ContextMenuEvent| self.note_menu(e, active))
+            .test_id("note-header")
+            .on_context_menu(move |e: &ContextMenuEvent| self.note_menu(e, target))
             .gap(px(12.))
             .mb(px(if small { 22. } else { 30. }))
-            .child(
-                label(
-                    note.title().to_owned(),
-                    if small { 32. } else { 40. },
-                    ui.text,
-                )
-                .font_family(SERIF)
-                .font_weight(FontWeight::BOLD)
-                .line_height(px(if small { 39. } else { 49. }))
-                .when(editing, |s| s.number_of_lines(2)),
-            )
+            .child(dynamic(move || {
+                let size = if small { 32. } else { 40. };
+                let height = px(if small { 39. } else { 49. });
+                if self.renaming.get() == Some(target) {
+                    self.rename_field(target, title.clone(), size)
+                        .font_family(SERIF)
+                        .font_weight(FontWeight::BOLD)
+                        .h(height)
+                        .into_element()
+                } else {
+                    label(title.clone(), size, ui.text)
+                        .font_family(SERIF)
+                        .font_weight(FontWeight::BOLD)
+                        .line_height(height)
+                        .when(editing, |s| s.number_of_lines(2))
+                        .when(is_desktop(), |title| {
+                            title.focusable(false).on_press(move |e: &PressEvent| {
+                                self.selected_entries.set(None);
+                                self.sidebar_selection.set(None);
+                                if e.clicks == 2 {
+                                    self.go(Command::StartRename(target));
+                                }
+                            })
+                        })
+                        .into_element()
+                }
+            }))
             .child(
                 row()
                     .gap(px(9.))
@@ -764,15 +1206,37 @@ impl Controller {
                         .min_h(px(0.))
                         .child(
                             input()
-                                .key(format!("editor-{}-{}", ws.library.current, active))
+                                .key(format!(
+                                    "editor-{}-{}-{}",
+                                    ws.library.current, active, ws.editor_version
+                                ))
                                 .test_id("editor")
                                 .on_context_menu(move |e: &ContextMenuEvent| {
                                     self.editor_menu(e, selection.get())
                                 })
                                 .label("Markdown editor")
+                                .on_focus(move || {
+                                    self.selected_entries.set(None);
+                                    self.sidebar_selection.set(None);
+                                })
                                 .element_ref(&self.editor)
                                 .multiline(true)
-                                .auto_focus(self.palette.get_untracked().is_none())
+                                // AppKit's text view can register I-beam cursor rectangles
+                                // even when the workspace ignores pointer events. Keep the
+                                // editor mounted, but hide its native view under palettes.
+                                .when(os() == nsh_core::platform::Os::MacOs, |editor| {
+                                    editor.style_when(
+                                        move || {
+                                            self.palette.get().is_some()
+                                                || matches!(
+                                                    self.popover.get(),
+                                                    Some((Popover::Browse, _))
+                                                )
+                                        },
+                                        |s| s.invisible(),
+                                    )
+                                })
+                                .auto_focus(!self.in_palette())
                                 .flex_1()
                                 .min_h(px(0.))
                                 .default_value(ws.draft.clone())
@@ -844,10 +1308,16 @@ impl Controller {
         }
         scroll()
             .test_id("reader")
-            .on_context_menu(move |e: &ContextMenuEvent| self.note_menu(e, active))
+            .on_context_menu(move |e: &ContextMenuEvent| self.note_menu(e, target))
             .key(format!("reader-{}-{}", ws.library.current, note.key))
             .flex_1()
-            .child(view().px(px(pad)).items_center().pb(px(60.)).child(article))
+            .child(
+                view()
+                    .px(px(pad))
+                    .items_center()
+                    .pb(px(60.))
+                    .child(article.bind_opacity(&reader_opacity)),
+            )
             .into_element()
     }
 
@@ -903,9 +1373,13 @@ impl Controller {
             Summary::Pending => ("Summarizing…", ui.muted),
         };
         view()
+            .when(self.palette.get_untracked().is_none(), |s| {
+                s.bind_opacity(&settle(0.35, 1., 220.))
+            })
             .p(px(16.))
             .rounded(px(12.))
             .bg(rgb(ui.surface))
+            .when(!reduce_motion(), fade_colors)
             .mb(px(24.))
             .gap(px(6.))
             .child(

@@ -38,10 +38,43 @@ cd dusk
 cargo run --locked
 ```
 
+On macOS, build and open the app bundle to see the Dusk icon in Finder.
+
+```sh
+sh scripts/bundle-macos.sh
+open target/release/Dusk.app
+```
+
 **Try the starter notebook.** On first launch, Dusk creates a **Personal**
 project with three example notes. Open **Writing in Dusk** and follow the
 **Markdown examples** link. In **Edit**, select a phrase and use the toolbar
 to format it. Switch to **Read** to check off a task or copy a code block.
+
+Click the open note’s name in the breadcrumb to browse the current project.
+Expand folders or type to filter files and folders by name or path. Use the
+arrow keys and **Enter** to open a note, or **Shift Enter** to edit it.
+
+### Run on an iPhone
+
+On an Apple silicon Mac, open Xcode and finish its first-launch setup.
+From the repository root, install the Rust targets and open the project.
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+open ios/Dusk.xcodeproj
+```
+
+1. In Xcode, sign in under **Settings → Accounts**. Select the **Dusk**
+   target, open **Signing & Capabilities** and choose your development team.
+   If Xcode reports that `app.dusk.notes` is taken, set a unique bundle ID.
+2. Connect and unlock your iPhone, trust the Mac if prompted and enable
+   **Developer Mode** under **Settings → Privacy & Security** on the phone.
+3. Select your iPhone as the run destination and press **⌘R**. For a local
+   preview, select an iPhone simulator and press **⌘R**.
+
+The iPhone app runs in portrait on iOS 15 or later. Its local library lives
+in **Files → On My iPhone → Dusk → Dusk**. To bring over your Mac notes,
+copy the project folders there and tap **Reload** in the sidebar.
 
 ## Right-click menus
 
@@ -98,14 +131,20 @@ cargo run --locked
 
 **Organize notes.** Use the folder-plus button beside **Notes** to create
 a folder. Each folder has its own buttons for adding subfolders and notes.
-Click a folder to collapse or expand it. To move an open note, use **Move note**
+Click a folder to collapse or expand it. Drag a note onto a folder in the
+sidebar to move it there. Drop it on the project name or **Notes** to move
+it to the project root. To move an open note, use **Move note**
 in the toolbar and choose a folder or **Project root**. This moves the Markdown
-file. After a move or rename, check links and image paths in affected notes.
-Dusk leaves the Markdown unchanged.
+file. When a move or rename affects wiki or Markdown links, Dusk shows a
+five-second countdown before updating them. Choose **Keep links as is** to
+cancel the edits. Check image paths separately after moving a note.
 
 **Edit with other tools.** Dusk saves atomically after a pause in typing, on
-navigation, and when the window loses focus or closes. Reload to pick up
-external changes. If the file changed on disk while you were writing, choose
+navigation, and when the window loses focus or closes. Dusk automatically
+detects changes to Markdown files and folders throughout the active project.
+Renaming or moving the open note within the project keeps it open at its new location.
+Use **Reload** to refresh all projects manually. If the file changed on disk
+while you were writing, choose
 **Save a copy** to keep your draft alongside the external version.
 
 **Link within a project.** A wiki link like `[[North pier|the pier]]` looks
@@ -118,21 +157,38 @@ Markdown links and images are relative to the current note. From
 ## Settings
 
 Open the gear beside **Reload** at the bottom of the sidebar. Changes apply
-immediately and are saved for this library.
+immediately and are saved for this library. **Appearance** contains the theme
+and sidebar options, **Dates** sets the date format, and **Summaries** on
+desktop contains the provider, model and summary style controls.
 
 - **Sidebar view** controls the height of note rows. Compact hides previews,
   Default shows a short preview and Roomy keeps the original spacing.
-- **Theme** offers Dusk, Aurora, Ember and a light theme called Linen.
+- **Auto-hide sidebar** on desktop reveals the sidebar when you move the
+  pointer to the left edge of the window. It hides when you move away.
+  Use the sidebar button or the usual sidebar shortcut to open it manually.
+- **Theme** offers Dusk, Aurora, Ember, Ocean and Forest, plus three light
+  themes, Linen, Rose and Frost.
 - **Date format** controls displayed dates and new daily filenames. The default
   is `YYYY-MM-DD`. Today and Calendar still find existing entries in any
   supported format, including entries moved to a subfolder.
-- **Summaries** on desktop can use [Oh My Pi](https://github.com/can1357/oh-my-pi)
+  **Rename existing notes** converts filenames in the previous format across
+  all projects and subfolders. If a destination already exists, Dusk stops
+  before renaming any files.
+- **Summaries** are off by default. On desktop, use **Enable summaries** in
+  Settings → Summaries to show the toolbar button and configuration options.
+  Turning it off cancels a running summary and clears the result. Dusk keeps
+  your choices for next time.
+- Enabled summaries can use [Oh My Pi](https://github.com/can1357/oh-my-pi)
   (`omp`, the default), [Claude Code](https://code.claude.com/docs/en/cli-reference)
   (`claude`) or [Codex CLI](https://developers.openai.com/codex/cli/) (`codex`).
   Install and sign in to the CLI you want, then make sure it’s on your `PATH`.
   Choose **Model** to load and search the CLI’s available models. Use the
   refresh button to check again or choose **CLI default** to follow the CLI’s
-  configuration. Dusk remembers your model choice separately for each CLI.
+  configuration. Dusk remembers the model and **Thinking level** separately
+  for each CLI. Available levels depend on the model.
+- **Tone** and **Perspective** apply to summaries from all providers.
+  **Concise** and **Infer from note** preserve the original instructions.
+  Select **First-person** or **Third-person** to request a specific perspective.
 
 ### What goes online?
 
@@ -142,8 +198,14 @@ make network requests.
 - **Remote images.** Opening a note with an HTTP or HTTPS image requests it
   from its host. For offline images, use relative paths inside the project.
 - **Optional summaries.** Loading the model list may contact your provider.
-  Dusk sends the current note’s title and text to the selected CLI only when
-  you choose **Summary** or retry a summary. Your model may process them remotely.
+  **Preview contents before summarizing** and **Redact sensitive data** are
+  independent switches, both on by default in Settings → Summaries.
+  With preview on, **Summarize** and **Retry** let you review and edit the
+  text before confirming. **Reset** restores the original preview. Edits
+  apply only to that request. With preview off,
+  both actions send immediately. Redaction masks IP addresses and common
+  credentials locally and leaves domain names visible. Your model may process
+  the submitted text remotely.
 
 ## Keyboard shortcuts
 
@@ -161,6 +223,8 @@ on all desktops.
 | `Ctrl B` | Show or hide the sidebar |
 | `Ctrl ,` | Open Settings |
 | `Ctrl S` | Save immediately |
+| `Ctrl Shift S` | Summarize the current note when summaries are enabled |
+| `Ctrl Enter` | Confirm and send the summary preview. Enter alone inserts a newline |
 | `Ctrl R` | Reload projects from disk |
 | `Alt ←` / `Alt →` | Go back or forward |
 | `←` / `→` | Change months in Calendar |
@@ -178,8 +242,8 @@ on platform runners.
 
 The screenshot shows the macOS app with a sample library. The
 [headless tests](src/app/spotlight_tests.rs) also exercise the compact layout
-in simulated iOS and Android environments. Mobile builds and device testing
-are still pending.
+in simulated iOS and Android environments. The [iOS project](ios/Dusk.xcodeproj)
+builds the shared Rust app for iPhone and the iOS Simulator.
 
 ```sh
 cargo build --release --locked

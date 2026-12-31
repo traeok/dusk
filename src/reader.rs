@@ -18,19 +18,17 @@ use std::{
 };
 
 pub fn body(source: &str, dir: &Path, folder: &str, app: Controller) -> impl IntoElement + use<> {
-    let mut display = DisplaySource::default();
-    if source.contains("[[") {
-        references(source, |item| {
-            if let Reference::Wiki { span, title, label } = item {
-                display.push(source, span, title, label);
-            }
-        });
-    }
-    let (markdown, offsets) = display.finish(source);
+    let (markdown, offsets) = display_source(source);
     let tasks = task_offsets(&markdown, &offsets);
+    let markdown = signal(markdown);
     let project = dir.to_owned();
     let folder = folder.to_owned();
     let ui = crate::style::colors();
+    let task_motion = if reduce_motion() {
+        ""
+    } else {
+        "transition duration-[190ms] ease-out active:scale-[0.8]"
+    };
     let classes = TextViewClasses {
         root: Some(
             format!(
@@ -45,10 +43,16 @@ pub fn body(source: &str, dir: &Path, folder: &str, app: Controller) -> impl Int
         heading3: Some("text-[18px] leading-[26px] mt-[8px]".into()),
         link: Some(format!("text-[#{:06x}] no-underline hover:underline", ui.accent).into()),
         strong: Some(format!("font-semibold text-[#{:06x}]", ui.text).into()),
-        task_marker: Some(format!("border-[#{:06x}] rounded-[4px]", ui.muted).into()),
+        task_marker: Some(
+            format!(
+                "border-[#{:06x}] rounded-[4px] hover:border-[#{:06x}] {task_motion}",
+                ui.muted, ui.accent
+            )
+            .into(),
+        ),
         task_marker_checked: Some(
             format!(
-                "bg-[#{:06x}] border-[#{:06x}] text-[#{:06x}]",
+                "bg-[#{:06x}] border-[#{:06x}] text-[#{:06x}] scale-[1.1]",
                 ui.accent, ui.accent, ui.panel
             )
             .into(),
@@ -79,7 +83,7 @@ pub fn body(source: &str, dir: &Path, folder: &str, app: Controller) -> impl Int
         ..Default::default()
     };
     text_view()
-        .markdown(markdown)
+        .markdown(move || markdown.get())
         .classes(classes)
         .selectable(true)
         .context_menu(vec![
@@ -106,6 +110,7 @@ pub fn body(source: &str, dir: &Path, folder: &str, app: Controller) -> impl Int
         .on_task_press(move |event: &TextViewTaskPressEvent| {
             if let Some(&Some(offset)) = tasks.get(event.index as usize) {
                 app.go(Command::Toggle(offset));
+                markdown.set(app.data.with(|ws| display_source(&ws.draft).0));
             }
         })
         .on_link_press(move |event: &TextViewLinkPressEvent| {
@@ -126,6 +131,21 @@ pub fn body(source: &str, dir: &Path, folder: &str, app: Controller) -> impl Int
                 )
             },
         )
+}
+
+fn display_source(source: &str) -> (SharedString, Arc<[Offset]>) {
+    let mut display = DisplaySource::default();
+    if source.contains("[[") {
+        references(source, |item| {
+            if let Reference::Wiki {
+                span, title, label, ..
+            } = item
+            {
+                display.push(source, span, title, label);
+            }
+        });
+    }
+    display.finish(source)
 }
 
 // NSH identifies tasks in document order, with footnotes after the body.
@@ -189,7 +209,7 @@ fn title(path: &str) -> Option<&str> {
     (!matches!(name, "" | "." | "..") && !path.contains([':', '\0'])).then_some(path)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Link {
     Wiki(String),
     Markdown(String),
@@ -209,7 +229,7 @@ pub(crate) fn links(source: &str) -> Vec<Link> {
     if source.contains('[') {
         references(source, |reference| match reference {
             Reference::Wiki { title, .. } => result.push(Link::Wiki(title.replace('\\', "/"))),
-            Reference::Link(url) => result.extend(link_target(url)),
+            Reference::Link(url, _) => result.extend(link_target(url)),
         });
     }
     result
@@ -221,7 +241,68 @@ enum Reference<'a> {
         title: &'a str,
         label: &'a str,
     },
-    Link(&'a str),
+    Link(&'a str, Option<Range<usize>>),
+}
+
+// The Markdown AST gives the position of the whole link or definition.
+// Locate the destination after the label so identical label text is untouched.
+fn destination(source: &str, node: &Node, url: &str) -> Option<Range<usize>> {
+    let pos = node.position()?;
+    let text = &source[pos.start.offset..pos.end.offset];
+    let value = match node {
+        Node::Link(link) => {
+            let start = link
+                .children
+                .last()
+                .and_then(Node::position)
+                .map_or(pos.start.offset, |p| p.end.offset);
+            source[start..pos.end.offset].split_once("](")?.1
+        }
+        Node::Definition(_) => text.split_once("]:")?.1,
+        _ => return None,
+    }
+    .trim_start();
+    let value = value.strip_prefix('<').unwrap_or(value);
+    let path = raw_path(url)?;
+    if !value.starts_with(path) {
+        return None;
+    }
+    source.substr_range(&value[..path.len()]).map(Into::into)
+}
+
+pub(crate) fn rewrite_links(
+    source: &str,
+    mut replace: impl FnMut(&Link) -> Option<String>,
+) -> Option<String> {
+    let mut edits = Vec::new();
+    references(source, |reference| {
+        let (link, span) = match reference {
+            Reference::Wiki { title, .. } => (
+                Link::Wiki(title.replace('\\', "/")),
+                source.substr_range(title).map(Into::into),
+            ),
+            Reference::Link(url, span) => {
+                let Some(link) = link_target(url) else { return };
+                (link, span)
+            }
+        };
+        if let Some(span) = span
+            && let Some(value) = replace(&link)
+        {
+            edits.push((span, value));
+        }
+    });
+    if edits.is_empty() {
+        return None;
+    }
+    // Several references can share the same definition.
+    edits.sort_by_key(|(span, _)| span.start);
+    edits.dedup_by_key(|(span, _)| span.start);
+    let mut body = source.to_owned();
+    for (span, value) in edits.into_iter().rev() {
+        body.replace_range(span, &value);
+    }
+    Some(body)
 }
 
 fn walk<'a>(node: &'a Node, visit: &mut impl FnMut(&'a Node)) {
@@ -246,15 +327,18 @@ fn references(source: &str, mut visit: impl FnMut(Reference<'_>)) {
             if let Node::Definition(def) = node {
                 definitions
                     .entry(def.identifier.as_str())
-                    .or_insert(def.url.as_str());
+                    .or_insert((def.url.as_str(), destination(source, node, &def.url)));
             }
         });
     }
     walk(&root, &mut |node| match node {
-        Node::Link(link) => visit(Reference::Link(&link.url)),
+        Node::Link(link) => visit(Reference::Link(
+            &link.url,
+            destination(source, node, &link.url),
+        )),
         Node::LinkReference(link) => {
-            if let Some(url) = definitions.get(link.identifier.as_str()) {
-                visit(Reference::Link(url));
+            if let Some((url, span)) = definitions.get(link.identifier.as_str()) {
+                visit(Reference::Link(url, span.clone()));
             }
         }
         Node::Text(text) => {
@@ -388,7 +472,10 @@ mod tests {
             "- [ ] café [[猫|cat]]\r\n- [X] [[Long title|short]]\r\n  - [x] τέλος `[[code]]`";
         let mut display = DisplaySource::default();
         references(source, |reference| {
-            if let Reference::Wiki { span, title, label } = reference {
+            if let Reference::Wiki {
+                span, title, label, ..
+            } = reference
+            {
                 display.push(source, span, title, label);
             }
         });

@@ -1,26 +1,33 @@
 use crate::{
     app::{Command, Controller, bind_key},
-    store::{Entry, Library, join, split},
+    store::{Entry, EntryGroup, Library, join},
     style::*,
     summary::{self, Model},
 };
 use nsh_core::{
+    Cursor, TransformKind,
     desktop::{WindowAttributes, WindowKind, WindowPosition},
-    element::{desktop, input},
+    element::{desktop, input, overlay},
     prelude::*,
 };
 use regex::RegexBuilder;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Popover {
+    Create(Mode),
+    Browse,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Search,
     New,
     NewIn(usize),
     NewFolder(Option<usize>),
-    Move(usize),
-    Rename(Entry),
+    Move(EntryGroup),
     Extract(Selection),
     Settings,
+    SummaryPreview,
     Models,
     Projects,
     NewProject,
@@ -101,18 +108,6 @@ fn choices(mode: Mode, query: &str, library: &Library) -> Vec<Choice> {
         }
         return results;
     }
-    if let Mode::Rename(entry) = mode {
-        let key = project.key(entry);
-        if !query.is_empty() && query != split(key).1 {
-            results.push(Choice::new(
-                Icon::Pen,
-                format!("Rename to “{query}”"),
-                key,
-                Command::Rename(entry, query.into()),
-            ));
-        }
-        return results;
-    }
     if let Mode::Extract(range) = mode {
         if !query.is_empty() {
             results.push(Choice::new(
@@ -124,20 +119,19 @@ fn choices(mode: Mode, query: &str, library: &Library) -> Vec<Choice> {
         }
         return results;
     }
-    if let Mode::Move(i) = mode {
-        let current = project.notes[i].folder();
+    if let Mode::Move(group) = mode {
         for folder in std::iter::once("").chain(project.folders.iter().map(String::as_str)) {
             let label = if folder.is_empty() {
                 "Project root"
             } else {
                 folder
             };
-            if current != folder && label.to_lowercase().contains(&query.to_lowercase()) {
+            if group.can_move_to(folder) && label.to_lowercase().contains(&query.to_lowercase()) {
                 results.push(Choice::new(
                     Icon::Folder,
                     label,
                     &project.name,
-                    Command::Move(i, folder.into()),
+                    Command::Move(group.clone(), folder.into()),
                 ));
             }
         }
@@ -303,9 +297,117 @@ fn model_choices(models: &[Model], query: &str, selected: Option<&str>) -> Vec<C
 }
 
 impl Controller {
-    pub fn overlay(self, mode: Mode) -> View {
+    pub fn creation_button(self, mode: Mode, build: impl FnOnce(Box<dyn Fn()>) -> View) -> View {
+        self.popover_button(Popover::Create(mode), build)
+    }
+
+    pub fn popover_button(
+        self,
+        popover: Popover,
+        build: impl FnOnce(Box<dyn Fn()>) -> View,
+    ) -> View {
+        let anchor = element_ref();
+        build(Box::new(move || {
+            if self
+                .popover
+                .get_untracked()
+                .is_some_and(|(_, current)| current == anchor)
+            {
+                self.go(Command::Dismiss);
+                return;
+            }
+            self.error.set(None);
+            self.renaming.set(None);
+            self.popover.set(Some((popover.clone(), anchor)));
+        }))
+        .element_ref(&anchor)
+    }
+
+    pub fn creation_popover(self, mode: Mode, anchor: ElementRef) -> impl IntoElement {
         let ui = colors();
+        let folder = matches!(mode, Mode::NewFolder(_));
+        let prompt = if folder { "Folder name" } else { "Note title" };
+        let action = if folder {
+            "Create folder"
+        } else {
+            "Create note"
+        };
+        let title = signal(String::new());
+        let submit = move || {
+            let choice = title.with_untracked(|name| {
+                self.data
+                    .with(|ws| choices(mode.clone(), name.trim(), &ws.library).pop())
+            });
+            if let Some(choice) = choice {
+                self.go(choice.command);
+            }
+        };
+        let submit_title = submit.clone();
+        overlay()
+            .anchor(&anchor)
+            .offset(px(6.))
+            .margin(px(10.))
+            .on_cancel(move || self.go(Command::Dismiss))
+            .on_press_outside(move |_: &Point<Points>| self.go(Command::Dismiss))
+            .child(
+                view()
+                    .test_id("creation-popover")
+                    .w(px(290.))
+                    .max_w(|| px(window().width.0 - 20.))
+                    .p(px(8.))
+                    .rounded(px(12.))
+                    .bg(rgb(ui.surface))
+                    .border_1()
+                    .border_color(rgb(ui.line))
+                    .shadow_lg()
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(
+                                input()
+                                    .test_id("query")
+                                    .placeholder(prompt)
+                                    .label(prompt)
+                                    .auto_focus(true)
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .h(px(36.))
+                                    .px(px(10.))
+                                    .rounded(px(7.))
+                                    .bg(rgb(ui.paper))
+                                    .text_size(px(15.))
+                                    .text_color(rgb(ui.text))
+                                    .placeholder_color(rgb(ui.muted))
+                                    .selection_color(rgb(ui.accent))
+                                    .on_change(move |value: &str| {
+                                        title.set(value.to_owned());
+                                        self.error.set(None);
+                                    })
+                                    .on_submit(move |_: &str| submit_title()),
+                            )
+                            .child(
+                                button(action, submit)
+                                    .test_id("confirm-creation")
+                                    .size(px(36.))
+                                    .bg(rgb(ui.accent))
+                                    .hover(|s| s.opacity(0.9))
+                                    .active(|s| s.opacity(0.8))
+                                    .disabled(move || title.with(|name| name.trim().is_empty()))
+                                    .disabled_style(|s| s.opacity(0.4))
+                                    .child(Icon::Check.draw(18., ui.panel)),
+                            ),
+                    )
+                    .child(dynamic(move || {
+                        self.error
+                            .get()
+                            .map(|error| label(error, 13., ui.warm).p(px(6.)))
+                    })),
+            )
+    }
+
+    pub fn overlay(self) -> View {
         view()
+            .cursor(Cursor::Default)
             .absolute()
             .left(px(0.))
             .top(px(0.))
@@ -321,25 +423,188 @@ impl Controller {
                     .top(px(0.))
                     .left(px(0.))
                     .bg(rgba(0x04040b99))
+                    .bind_opacity(&settle(0., 1., 200.))
                     .on_press(move || self.go(Command::Dismiss)),
             )
             .child(
                 view()
                     .mt(px(if is_desktop() { 70. } else { 14. }))
+                    .bind_opacity(&settle(0., 1., 240.))
+                    .bind_transform(TransformKind::TranslateY, &settle(-12., 0., 240.))
                     .w_full()
                     .max_w(px(590.))
                     .max_h(relative(0.8))
                     .rounded(px(15.))
                     .shadow_2xl()
                     .border_1()
-                    .border_color(rgb(ui.line))
+                    .border_color(move || rgb(self.theme.get().colors().line))
+                    .when(!reduce_motion(), fade_colors)
                     .overflow_hidden()
-                    .child(if mode == Mode::Settings {
-                        self.settings()
-                    } else {
-                        self.palette_view(mode, false)
-                    }),
+                    .child(
+                        when(
+                            move || self.palette.get() == Some(Mode::Settings),
+                            move || self.settings(),
+                        )
+                        .otherwise(move || {
+                            dynamic(move || {
+                                self.palette
+                                    .get()
+                                    .filter(|mode| *mode != Mode::Settings)
+                                    .map(|mode| match mode {
+                                        Mode::SummaryPreview => self.summary_preview(),
+                                        _ => self.palette_view(mode, false),
+                                    })
+                            })
+                        }),
+                    ),
             )
+    }
+
+    fn summary_preview(self) -> View {
+        let ui = colors();
+        let preview = view()
+            .test_id("summary-preview")
+            .bg(rgb(ui.surface))
+            .flex_shrink_1()
+            .child(
+                row()
+                    .h(px(56.))
+                    .px(px(18.))
+                    .flex_shrink_0()
+                    .gap(px(10.))
+                    .child(Icon::Spark.draw(18., ui.accent))
+                    .child(
+                        label("Review before sending", 17., ui.text)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(spacer())
+                    .child(tool(Icon::Close, "Close preview", move || {
+                        self.go(Command::Dismiss)
+                    })),
+            )
+            .child(rule());
+        let request = match self.summary_request() {
+            Ok(request) => request,
+            Err(error) => {
+                return preview.child(label(format!("{error:#}"), 14., ui.warm).p(px(18.)));
+            }
+        };
+        let provider = request.provider.name();
+        let field = if request.system_prompt.is_some() {
+            "Note"
+        } else {
+            "Prompt"
+        };
+        let system = request.system_prompt.clone();
+        let prompt = signal(request.prompt.clone());
+        let editor = element_ref();
+        let pending = stored(Some(request));
+        let reset = move || {
+            if let Some(original) = pending.with(|r| r.as_ref().map(|r| r.prompt.clone())) {
+                prompt.set(original);
+                editor.focus();
+            }
+        };
+        let send = move || {
+            if self.palette.get_untracked() != Some(Mode::SummaryPreview) {
+                return;
+            }
+            let text = prompt.get_untracked();
+            if text.trim().is_empty() {
+                return;
+            }
+            if let Some(mut request) = pending.replace(None) {
+                request.prompt = text;
+                self.send_summary(request);
+            }
+        };
+        let shortcut = "mod+enter";
+        if is_desktop() {
+            bind_key(shortcut, send);
+        }
+        let content = view()
+            .flex_shrink_1()
+            .min_h(px(0.))
+            .p(px(18.))
+            .gap(px(8.))
+            .when_some(system, |v, system| {
+                v.child(
+                    label("System instructions", 13., ui.secondary)
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(
+                    scroll()
+                        .max_h(px(120.))
+                        .min_h(px(0.))
+                        .flex_shrink_1()
+                        .child(
+                            label(system, 13., ui.prose)
+                                .test_id("summary-system")
+                                .font_family("monospace")
+                                .line_height(px(20.)),
+                        ),
+                )
+            })
+            .child(label(
+                format!("{field} · Edits apply only to this summary"),
+                13.,
+                ui.secondary,
+            ))
+            .child(
+                input()
+                    .test_id("summary-prompt")
+                    .label("Edit text before sending")
+                    .element_ref(&editor)
+                    .auto_focus(true)
+                    .multiline(true)
+                    .value(prompt)
+                    .h(px(280.))
+                    .flex_shrink_1()
+                    .min_h(px(80.))
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .bg(rgb(ui.paper))
+                    .font_family("monospace")
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(rgb(ui.prose))
+                    .selection_color(rgb(ui.accent))
+                    .on_change(move |text: &str| prompt.set(text.to_owned())),
+            );
+        preview.child(content).child(rule()).child(
+            row()
+                .flex_shrink_0()
+                .p(px(14.))
+                .gap(px(8.))
+                .child(label(provider, 13., ui.muted).flex_1().truncate())
+                .child(
+                    button("Restore the original preview", reset)
+                        .test_id("reset-summary")
+                        .px(px(12.))
+                        .disabled(move || {
+                            prompt.with(|text| {
+                                pending.with(|r| r.as_ref().is_none_or(|r| r.prompt == *text))
+                            })
+                        })
+                        .disabled_style(|s| s.opacity(0.4))
+                        .child(label("Reset", 13., ui.secondary)),
+                )
+                .child(
+                    button("Cancel", move || self.go(Command::Dismiss))
+                        .test_id("cancel-summary")
+                        .px(px(12.))
+                        .child(label("Cancel", 13., ui.secondary)),
+                )
+                .child(
+                    primary("Summarize", Icon::Spark, send)
+                        .when(is_desktop(), |button| {
+                            button.child(label(key_label(shortcut), 12., ui.panel))
+                        })
+                        .disabled(move || prompt.with(|text| text.trim().is_empty()))
+                        .disabled_style(|s| s.opacity(0.4))
+                        .test_id("send-summary"),
+                ),
+        )
     }
 
     pub fn search_window(self) -> desktop::Window {
@@ -359,14 +624,14 @@ impl Controller {
                 self.popup.replace(None);
             })
             .content(move || {
-                provide_context(self.theme.get_untracked().colors());
+                provide_context(self.theme);
                 self.palette_view(Mode::Search, true)
             })
     }
 
     fn palette_view(self, mode: Mode, detached: bool) -> View {
         let ui = colors();
-        let (icon, prompt, hint) = match mode {
+        let (icon, prompt, hint) = match &mode {
             Mode::Search => (
                 Icon::Search,
                 "Search notes or type a new title",
@@ -378,15 +643,21 @@ impl Controller {
                 "Folder name",
                 "Type a folder name and press Enter",
             ),
-            Mode::Rename(_) => (Icon::Pen, "New name", "Edit the name and press Enter"),
             Mode::Extract(..) => (
                 Icon::Link,
                 "New note title",
                 "Enter a title to replace the selection with a link",
             ),
-            Mode::Move(_) => (Icon::Folder, "Move note to…", "No matching folders"),
+            Mode::Move(group) => {
+                let prompt = match group.entries.as_ref() {
+                    [(Entry::Note(_), _)] => "Move note to…",
+                    [(Entry::Folder(_), _)] => "Move folder to…",
+                    _ => "Move selection to…",
+                };
+                (Icon::Folder, prompt, "No matching folders")
+            }
             Mode::Models => (Icon::Spark, "Filter models", "No matching models"),
-            Mode::Settings => unreachable!(),
+            Mode::Settings | Mode::SummaryPreview => unreachable!(),
             Mode::Projects => (
                 Icon::Folder,
                 "Find or create a project",
@@ -405,14 +676,15 @@ impl Controller {
         };
         let catalog = stored(Vec::<Model>::new());
         let query_text = stored(String::new());
+        let filter_mode = mode.clone();
         let filter = move |query: &str| {
             self.data.with(|ws| {
-                if mode == Mode::Models {
+                if filter_mode == Mode::Models {
                     let prefs = &ws.library.preferences;
                     let model = prefs.models.get(&prefs.provider).map(String::as_str);
                     catalog.with(|models| model_choices(models, query, model))
                 } else {
-                    choices(mode, query.trim(), &ws.library)
+                    choices(filter_mode.clone(), query.trim(), &ws.library)
                 }
             })
         };
@@ -424,9 +696,11 @@ impl Controller {
         let status = signal(None::<String>);
         if mode == Mode::Models {
             let provider = self.data.with(|ws| ws.library.preferences.provider);
+            let filter = filter.clone();
             effect(move || {
                 refresh.get();
                 status.set(Some(format!("Loading models from {}…", provider.name())));
+                let filter = filter.clone();
                 spawn(async move {
                     match summary::models(provider).await {
                         Ok(models) => {
@@ -462,18 +736,10 @@ impl Controller {
             });
         }
         bind_key("shift+enter", move || submit(true));
-        let initial = match mode {
-            Mode::Rename(entry) => Some(
-                self.data
-                    .with(|ws| split(ws.library.project().key(entry)).1.to_owned()),
-            ),
-            _ => None,
-        };
+        let models = mode == Mode::Models;
         let field = input()
             .test_id("query")
-            .when_some(initial, |s, title| {
-                s.default_value(title).select_text_on_focus(true)
-            })
+            .cursor(Cursor::Text)
             .placeholder(prompt)
             .label(prompt)
             .auto_focus(true)
@@ -484,7 +750,7 @@ impl Controller {
             .placeholder_color(rgb(ui.muted))
             .selection_color(rgb(ui.accent))
             .on_change(move |query: &str| {
-                if mode == Mode::Models {
+                if models {
                     query_text.replace(query.to_owned());
                 }
                 results.replace(filter(query));
@@ -496,6 +762,7 @@ impl Controller {
             .on_submit(move |_: &str| submit(false));
         view()
             .key(format!("{mode:?}"))
+            .cursor(Cursor::Default)
             .bg(rgb(ui.surface))
             .when(detached, |v| v.flex_1())
             .child(

@@ -89,12 +89,78 @@ impl Theme {
                 green: 0x32744f,
                 hover: 0x28443a11,
             },
+            Self::Ocean => Colors {
+                panel: 0x101a2c,
+                paper: 0x16243b,
+                surface: 0x20314b,
+                line: 0x304560,
+                text: 0xf2f7ff,
+                prose: 0xd5e1f2,
+                secondary: 0xb4c9e3,
+                muted: 0x95acc8,
+                quiet: 0x6a829e,
+                accent: 0x8cc9ff,
+                highlight: 0x2a4464,
+                warm: 0xffce8e,
+                green: 0x84dbbf,
+                hover: 0xb9dcff13,
+            },
+            Self::Forest => Colors {
+                panel: 0x13211c,
+                paper: 0x1b2c24,
+                surface: 0x26392f,
+                line: 0x3b5043,
+                text: 0xf2f7ed,
+                prose: 0xd9e4d5,
+                secondary: 0xc2d2bf,
+                muted: 0x9eaf9b,
+                quiet: 0x778d7b,
+                accent: 0xc4df91,
+                highlight: 0x364d34,
+                warm: 0xffcb94,
+                green: 0x97d8b0,
+                hover: 0xe5ffcf12,
+            },
+            Self::Rose => Colors {
+                panel: 0xf6e8eb,
+                paper: 0xfff9fa,
+                surface: 0xfcf1f3,
+                line: 0xe5cdd3,
+                text: 0x3a252c,
+                prose: 0x513841,
+                secondary: 0x674d56,
+                muted: 0x80616b,
+                quiet: 0x9d8089,
+                accent: 0x9c365d,
+                highlight: 0xf5d9e3,
+                warm: 0xa24b29,
+                green: 0x357357,
+                hover: 0x8e315115,
+            },
+            Self::Frost => Colors {
+                panel: 0xe6eef6,
+                paper: 0xf9fcff,
+                surface: 0xf1f6fb,
+                line: 0xcddbea,
+                text: 0x192c43,
+                prose: 0x32465d,
+                secondary: 0x475c75,
+                muted: 0x5b7089,
+                quiet: 0x7c8fa5,
+                accent: 0x285eaa,
+                highlight: 0xd8e7fc,
+                warm: 0x9b4c22,
+                green: 0x267456,
+                hover: 0x23558512,
+            },
         }
     }
 }
 
 pub(crate) fn colors() -> Colors {
-    use_context::<Colors>().unwrap_or_else(|| Theme::Dusk.colors())
+    use_context::<Signal<Theme>>()
+        .map_or(Theme::Dusk, |theme| theme.get())
+        .colors()
 }
 
 pub const COLUMN: f32 = 680.;
@@ -124,13 +190,36 @@ pub fn spacer() -> View {
 }
 pub fn rule() -> View {
     let ui = colors();
-    view().h(px(1.)).bg(rgb(ui.line)).flex_shrink_0()
+    view()
+        .h(px(1.))
+        .bg(rgb(ui.line))
+        .flex_shrink_0()
+        .when(!reduce_motion(), fade_colors)
+}
+pub fn fade_colors<S: Styled>(style: S) -> S {
+    style.transition_colors().duration(180.).ease_out()
 }
 pub fn label(s: impl Into<SharedString>, size: f32, ink: u32) -> Text {
-    text(s.into()).text_size(px(size)).text_color(rgb(ink))
+    text(s.into())
+        .text_size(px(size))
+        .text_color(rgb(ink))
+        .when(!reduce_motion(), fade_colors)
+}
+
+pub fn settle(from: f32, to: f32, ms: f32) -> AnimatedValue {
+    if reduce_motion() {
+        return animated_value(to);
+    }
+    let value = animated_value(from);
+    let _ = value.timing(to, ms, Easing::Bezier(0.2, 0., 0.2, 1.));
+    value
 }
 
 pub fn button(hint: impl Into<SharedString>, action: impl Fn() + 'static) -> View {
+    button_view(hint).on_press(action)
+}
+
+pub fn button_view(hint: impl Into<SharedString>) -> View {
     let ui = colors();
     let hint = hint.into();
     row()
@@ -151,9 +240,11 @@ pub fn button(hint: impl Into<SharedString>, action: impl Fn() + 'static) -> Vie
                 .into_element(),
         )
         .cursor_pointer()
+        .when(!reduce_motion(), |s| {
+            s.transition_colors().duration(160.).ease_out()
+        })
         .hover(|s| s.bg(rgba(ui.hover)))
         .active(|s| s.bg(rgb(ui.highlight)))
-        .on_press(action)
 }
 
 pub fn tool(icon: Icon, hint: impl Into<SharedString>, action: impl Fn() + 'static) -> View {
@@ -168,6 +259,7 @@ pub fn primary(title: &'static str, icon: Icon, action: impl Fn() + 'static) -> 
     button(title, action)
         .bg(rgb(ui.accent))
         .px(px(14.))
+        .when(!reduce_motion(), |s| s.transition_opacity())
         .hover(|s| s.opacity(0.9))
         .active(|s| s.opacity(0.8))
         .child(icon.draw(16., ui.panel))
@@ -200,6 +292,18 @@ pub fn hills(theme: Theme) -> impl IntoElement {
         ],
         Theme::Linen => [
             "eee6d8", "efd2b5", "ffc18f", "92a49a", "77918a", "54796e", "92ab9c", "c8d6c6",
+        ],
+        Theme::Ocean => [
+            "152d4a", "375e8d", "f2ac87", "49658d", "314e73", "223f63", "192f4f", "13243b",
+        ],
+        Theme::Forest => [
+            "1d362a", "627550", "e8b878", "607953", "415e42", "2f4935", "21392c", "192b23",
+        ],
+        Theme::Rose => [
+            "f5dbe3", "f4b9be", "ffcf91", "c8889d", "b7798d", "996879", "bd8e9a", "e5bec8",
+        ],
+        Theme::Frost => [
+            "dae8f8", "b8d5ef", "ffd9bc", "89adcf", "7198bd", "577ba0", "87a6c6", "c2d7ec",
         ],
     };
     let mut art = include_str!("../assets/horizon.svg").to_owned();
@@ -318,7 +422,7 @@ pub(crate) fn relative_time(time: SystemTime, format: DateFormat) -> String {
     } else if delta.num_hours() < 24 && then.date_naive() == now.date_naive() {
         format!("{}h", delta.num_hours())
     } else if then.date_naive() == now.date_naive() - chrono::Duration::days(1) {
-        "Yest".to_owned()
+        "1d".to_owned()
     } else {
         format.format(then.date_naive())
     }

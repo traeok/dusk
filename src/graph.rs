@@ -120,7 +120,38 @@ struct Camera {
     pan: Point<Points>,
     zoom: f32,
     hover: Option<usize>,
+    floating: Option<usize>,
 }
+
+// The canvas moves only the painted node. Its hit target and layout stay
+// anchored, so a stationary pointer cannot trigger repeated enter/leave events.
+#[derive(Clone, Copy)]
+struct NodeMotion {
+    x: AnimatedValue,
+    y: AnimatedValue,
+}
+
+impl NodeMotion {
+    fn new() -> Self {
+        Self {
+            x: animated_value(0.),
+            y: animated_value(0.),
+        }
+    }
+
+    fn follow(self, offset: Option<Point<Points>>) {
+        if reduce_motion() {
+            self.x.set(0.);
+            self.y.set(0.);
+            return;
+        }
+        let (x, y) = offset.map_or((0., 0.), |p| (p.x.0 * 0.18, -6. + p.y.0 * 0.12));
+        let spring = Spring::new(320.).damping_ratio(0.9);
+        let _ = self.x.spring(x, spring);
+        let _ = self.y.spring(y, spring);
+    }
+}
+
 impl Camera {
     fn zoom_at(&mut self, anchor: Point<Points>, factor: f32) {
         let next = (self.zoom * factor).clamp(0.12, 12.);
@@ -179,7 +210,7 @@ impl Graph {
             .map(|(i, _)| i)
     }
 
-    fn draw(&mut self, cam: Camera, ui: Colors) -> Painter {
+    fn draw(&mut self, cam: Camera, ui: Colors, float: NodeMotion) -> Painter {
         let area = bounds(Point::default(), cam.viewport);
         let w = cam.viewport.width.0;
         let h = cam.viewport.height.0;
@@ -248,17 +279,26 @@ impl Graph {
                 4.5 + (node.degree as f32).sqrt().min(4.)
             };
             if marked {
-                pen = pen
-                    .begin_path()
-                    .fill_style(rgb(ui.highlight))
-                    .arc(c.x, c.y, 17., 0., std::f32::consts::TAU)
-                    .fill();
+                pen = pen.begin_path().fill_style(rgb(ui.highlight));
+                pen = if cam.floating == Some(i) {
+                    let radius = float.y.interpolate(&[-6., 0.], &[22., 17.]);
+                    pen.arc(c.x, c.y, &radius, 0., std::f32::consts::TAU)
+                } else {
+                    pen.arc(c.x, c.y, 17., 0., std::f32::consts::TAU)
+                }
+                .fill();
+            }
+            if cam.floating == Some(i) {
+                pen = pen.save().translate(&float.x, &float.y);
             }
             pen = pen
                 .begin_path()
                 .fill_style(rgb(ink))
                 .arc(c.x, c.y, r, 0., std::f32::consts::TAU)
                 .fill();
+            if cam.floating == Some(i) {
+                pen = pen.restore();
+            }
             taken.push(bounds(c - point(px(10.), px(10.)), size(px(20.), px(20.))));
         }
         let font = "14px system-ui";
@@ -290,6 +330,9 @@ impl Graph {
                 continue;
             }
             taken.push(rect);
+            if cam.floating == Some(i) {
+                pen = pen.save().translate(&float.x, &float.y);
+            }
             pen = pen
                 .fill_style(rgb(ui.paper))
                 .begin_path()
@@ -297,6 +340,9 @@ impl Graph {
                 .fill()
                 .fill_style(rgb(if emphasis { ui.accent } else { ui.secondary }))
                 .fill_text_max_width(&n.title, x, y, px(width.max(1.)));
+            if cam.floating == Some(i) {
+                pen = pen.restore();
+            }
         }
         pen
     }
@@ -313,8 +359,8 @@ impl Controller {
                 .gap(px(18.))
                 .child(Icon::Graph.draw(34., ui.accent))
                 .child(label("No notes to connect yet", 18., ui.text))
-                .child(primary("New note", Icon::Plus, move || {
-                    self.go(Command::Palette(crate::palette::Mode::New))
+                .child(self.creation_button(crate::palette::Mode::New, |open| {
+                    primary("New note", Icon::Plus, open)
                 }));
         }
         let graph = stored(Graph::new(ws));
@@ -324,17 +370,37 @@ impl Controller {
             ..Default::default()
         });
         let drag = stored(None);
-        let surface = canvas(move || graph.with(|g| g.draw(cam.get(), ui)))
+        let float = NodeMotion::new();
+        let surface = canvas(move || graph.with(|g| g.draw(cam.get(), ui, float)))
             .test_id("network")
             .size_full()
             .on_layout(move |b: &Bounds<Points>| cam.update(|c| c.viewport = b.size))
             .on_mouse_move(move |e: &MouseEvent| {
-                let hover = graph.with(|g| g.hit(e.position));
-                if cam.get_untracked().hover != hover {
-                    cam.update(|c| c.hover = hover);
+                let (hover, offset) = graph.with(|g| {
+                    let hover = g.hit(e.position);
+                    (hover, hover.map(|i| e.position - g.nodes[i].center))
+                });
+                let previous = cam.get_untracked().hover;
+                if hover != previous {
+                    cam.update(|c| {
+                        c.hover = hover;
+                        if hover.is_some() {
+                            c.floating = hover;
+                        }
+                    });
+                }
+                if hover.is_some() || previous.is_some() {
+                    if hover.is_some() && previous != hover {
+                        float.x.set(0.);
+                        float.y.set(0.);
+                    }
+                    float.follow(offset);
                 }
             })
-            .on_mouse_leave(move |_: &MouseEvent| cam.update(|c| c.hover = None))
+            .on_mouse_leave(move |_: &MouseEvent| {
+                cam.update(|c| c.hover = None);
+                float.follow(None);
+            })
             .on_wheel(move |e: &WheelEvent| {
                 cam.update(|c| c.zoom_at(e.position, (-e.delta.points(px(22.)).y.0 * 0.004).exp()))
             })

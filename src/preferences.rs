@@ -2,14 +2,63 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Preferences {
     pub density: Density,
+    pub auto_hide_sidebar: bool,
     pub date_format: DateFormat,
+    pub previous_date_format: Option<DateFormat>,
     pub theme: Theme,
+    pub summaries_enabled: bool,
+    pub preview_summary: bool,
+    pub redact_sensitive_data: bool,
     pub provider: Provider,
     pub models: BTreeMap<Provider, String>,
+    pub thinking: BTreeMap<Provider, ThinkingLevel>,
+    pub tone: Tone,
+    pub perspective: Perspective,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            density: Density::default(),
+            auto_hide_sidebar: false,
+            date_format: DateFormat::default(),
+            previous_date_format: None,
+            theme: Theme::default(),
+            summaries_enabled: false,
+            preview_summary: true,
+            redact_sensitive_data: true,
+            provider: Provider::default(),
+            models: BTreeMap::new(),
+            thinking: BTreeMap::new(),
+            tone: Tone::default(),
+            perspective: Perspective::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Tone {
+    #[default]
+    Concise,
+    Optimistic,
+    Neutral,
+    Professional,
+    Casual,
+    Empathetic,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Perspective {
+    #[default]
+    Infer,
+    FirstPerson,
+    ThirdPerson,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +126,42 @@ pub(crate) enum Theme {
     Aurora,
     Ember,
     Linen,
+    Ocean,
+    Forest,
+    Rose,
+    Frost,
+}
+
+impl Theme {
+    pub fn is_light(self) -> bool {
+        matches!(self, Self::Linen | Self::Rose | Self::Frost)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ThinkingLevel {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl ThinkingLevel {
+    pub fn value(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
